@@ -5,7 +5,7 @@
 # counterpart — this is scoped to GMPRecord / GMPApplicationLogs only.
 #
 # Every application lands in one of two groups:
-#   "returned" — it is sitting back on the step YOU last completed, either
+#   "returned" — it is sitting back on a step YOU have completed, either
 #                because someone downstream sent it back or because it never
 #                left (the Evaluator's "For Compliance" self-loop). Yours to
 #                act on, and labelled with WHO sent it back.
@@ -174,6 +174,11 @@ def _resolve(db: Session, username: Optional[str], user_id: Optional[int]) -> Li
     # Ordered so, within each record_id group, the highest del_index (most
     # recent) comes first; setdefault then keeps only that first hit.
     my_log_by_record: Dict[int, GMPApplicationLogs] = {}
+    # Same logs, kept per step: {record_id: {step: latest completed log at that
+    # step}}. A user who hands an application to themselves at another step
+    # (Evaluator -> Checker, both them) has completed several steps on it, and
+    # a return can land on any of them — not only the last one they finished.
+    my_logs_by_step: Dict[int, Dict[str, GMPApplicationLogs]] = {}
     if record_ids:
         my_logs = (
             db.query(GMPApplicationLogs)
@@ -190,6 +195,10 @@ def _resolve(db: Session, username: Optional[str], user_id: Optional[int]) -> Li
         )
         for log in my_logs:
             my_log_by_record.setdefault(log.gmp_record_id, log)
+            if log.application_step:
+                my_logs_by_step.setdefault(log.gmp_record_id, {}).setdefault(
+                    log.application_step, log
+                )
 
     latest_meta = _latest_completed_meta(db, record_ids)
 
@@ -210,14 +219,20 @@ def _resolve(db: Session, username: Optional[str], user_id: Optional[int]) -> Li
         if (action or "").strip().upper() == ACTION_REROUTE:
             continue
 
-        my_log = my_log_by_record.get(rid)
-        your_step = my_log.application_step if my_log else None
-
-        # Back with you when the application is sitting on the very step you
-        # last completed. Deliberately compared against YOUR step rather than
+        # Back with you when the application is sitting on a step you have
+        # already completed on it. Compared against YOUR steps rather than
         # hard-coded to "Evaluator": a QA Admin whose work came back from LRD
         # Chief Admin is in exactly the same position and reads the same way.
-        is_return = bool(current_step) and current_step == your_step
+        #
+        # Any step you completed counts, not just the last one: Evaluator ->
+        # Checker (both you) -> returned to Evaluator leaves your latest
+        # completed step as "Checker", yet the application is back on
+        # "Evaluator", which is yours. Normal hand-offs are unaffected — a
+        # forward lands on a step you have not completed yet.
+        my_steps = my_logs_by_step.get(rid, {})
+        is_return = bool(current_step) and current_step in my_steps
+        my_log = my_steps[current_step] if is_return else my_log_by_record.get(rid)
+        your_step = my_log.application_step if my_log else None
         label = _return_label(step, decision, current_step) if is_return else current_step
 
         resolved.append({
