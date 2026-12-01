@@ -7,6 +7,7 @@ from sqlalchemy import func, desc, or_, and_, case, cast, String
 from typing import Optional, List, Tuple, Dict
 from datetime import date, datetime, timezone, timedelta
 from app.models.gmp_record import GMPRecord, GMPDelegation, GMPApplicationLogs, GMPFieldAuditLog
+from app.models.application_document import ApplicationDocument
 from app.schemas.gmp_record import GMPRecordCreate, GMPRecordUpdate
 from app.crud.notification import create_notification, already_notified_today
 from app.schemas.notification import NotificationCreate
@@ -798,9 +799,26 @@ def get_gmp_records(
         for row in db.query(eval_logs).filter(eval_logs.c.rn == 1).all():
             evaluator_by_record[row.gmp_record_id] = row.user_name
 
+    # "Documents" column — non-deleted uploads per DTN (same rule as the
+    # Documents popup: any entry type / category). One grouped query per page.
+    doc_count_by_dtn: Dict[str, int] = {}
+    page_dtns = {str(r.GMP_DTN) for r in records if r.GMP_DTN}
+    if page_dtns:
+        for dtn_str, n in (
+            db.query(ApplicationDocument.db_dtn, func.count(ApplicationDocument.id))
+            .filter(
+                ApplicationDocument.db_dtn.in_(page_dtns),
+                ApplicationDocument.is_deleted == 0,
+            )
+            .group_by(ApplicationDocument.db_dtn)
+            .all()
+        ):
+            doc_count_by_dtn[dtn_str] = n
+
     for r in records:
         r.all_issuances = issuances_by_dtn.get(r.GMP_DTN, [])
         r.latest_evaluator = evaluator_by_record.get(r.GMP_ID)
+        r.document_count = doc_count_by_dtn.get(str(r.GMP_DTN), 0) if r.GMP_DTN else 0
         if not r.GMP_RELATED_DTN and r.GMP_DTN in related_dtn_by_dtn:
             r.GMP_RELATED_DTN = related_dtn_by_dtn[r.GMP_DTN]
 

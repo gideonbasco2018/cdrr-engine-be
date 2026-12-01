@@ -341,6 +341,11 @@ class GMPTaskResponse(BaseModel):
     # Populated in get_tasks_for_user, not model columns.
     from_step: Optional[str] = None
     revision: Optional[int] = None
+    # Recommendation picked by the step that sent this task, and how many
+    # non-deleted documents are uploaded for its DTN. Also populated in
+    # _enrich_task_logs, not model columns.
+    from_recommendation: Optional[str] = None
+    document_count: int = 0
     # ── Assignee info, resolved live from user_id (see note on
     # GMPApplicationLogResponse). The task list / WorkflowModal read these. ──
     assignee_username: Optional[str] = None
@@ -523,6 +528,9 @@ class GMPRecordResponse(GMPRecordBase):
     # Username on the latest Evaluator-step log — set
     # per page in get_gmp_records; None when the record never reached Evaluator.
     latest_evaluator: Optional[str] = None
+    # Non-deleted documents uploaded for this record's DTN — set per page in
+    # get_gmp_records for the Queue's "Documents" column; 0 elsewhere.
+    document_count: int = 0
     model_config = ConfigDict(from_attributes=True)
 
 

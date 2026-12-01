@@ -15,6 +15,7 @@ from sqlalchemy import func, and_, or_
 from typing import Optional, List, Tuple, Dict, Any
 from datetime import datetime, timezone, timedelta
 from app.models.gmp_record import GMPApplicationLogs, GMPRecord
+from app.models.application_document import ApplicationDocument
 from app.models.user import User
 from app.crud.notification import create_notification, already_notified_today
 from app.crud.gmp_record import (
@@ -238,6 +239,61 @@ def _assignee_match(username: Optional[str], user_id: Optional[int]):
     return GMPApplicationLogs.user_id == user_id
 
 
+# action_type values that are bookkeeping, not a recommendation a person picked.
+_NON_RECOMMENDATION_ACTIONS = {
+    "REASSIGNMENT", "REROUTE", "ISSUANCE_ADDED", "PERMANENT_CLOSE",
+}
+
+
+# What the "Recommendation" column says for a task that came straight from
+# Decking: Decking has no recommendation of its own, so it is named after
+# which Decking visit it was — the first one is a "New Deck", any later one
+# (the application was sent back to Decking and decked again) is a "Redeck".
+NEW_DECK_RECOMMENDATION = "New Deck"
+REDECK_RECOMMENDATION = "Redeck"
+
+
+def _deck_label(revision: Optional[int]) -> str:
+    return NEW_DECK_RECOMMENDATION if (revision or 1) <= 1 else REDECK_RECOMMENDATION
+
+
+def _sender_recommendation(
+    log: GMPApplicationLogs,
+    action_by_index: Dict[tuple, Optional[str]],
+    prev_by_index: Dict[tuple, Optional[int]],
+    step_by_index: Dict[tuple, str],
+    log_revision: Dict[tuple, int],
+) -> Optional[str]:
+    """The recommendation picked by the step that handed this task over.
+
+    - a task sitting at Decking itself -> New Deck (1st visit) / Redeck (later)
+    - otherwise start at the log this one came from (del_previous):
+      - a real recommendation -> that is the answer
+      - no recommendation, and the sender was a Decking visit -> New Deck /
+        Redeck, by which visit that was
+      - only a reassignment / reroute (bookkeeping) -> keep walking back a few
+        hops, since that log is just a handover, not a decision
+      - no recommendation at any other step -> None (never reach past it to an
+        older step's value, which would be out of date)"""
+    rid = log.gmp_record_id
+    if log.application_step == "Decking":
+        return _deck_label(log_revision.get((rid, log.del_index)))
+    didx = log.del_previous
+    for _ in range(10):
+        if not didx:
+            return None
+        act = action_by_index.get((rid, didx))
+        if act in _NON_RECOMMENDATION_ACTIONS:
+            didx = prev_by_index.get((rid, didx))
+            continue
+        if act:
+            return act
+        if step_by_index.get((rid, didx)) == "Decking":
+            return _deck_label(log_revision.get((rid, didx)))
+        return None
+    return None
+
+
 def _enrich_task_logs(db: Session, logs: List[GMPApplicationLogs]) -> None:
     """Attach the extra, non-persisted info the Tasks page needs to each log:
     all_issuance_types, from_step, revision and the assignee's live name/alias.
@@ -295,17 +351,26 @@ def _enrich_task_logs(db: Session, logs: List[GMPApplicationLogs]) -> None:
                 GMPApplicationLogs.del_index,
                 GMPApplicationLogs.application_step,
                 GMPApplicationLogs.del_previous,
+                GMPApplicationLogs.action_type,
             )
             .filter(GMPApplicationLogs.gmp_record_id.in_(record_ids))
             .order_by(GMPApplicationLogs.gmp_record_id, GMPApplicationLogs.del_index)
             .all()
         )
         step_by_index: Dict[tuple, str] = {
-            (rid, didx): step for rid, didx, step, _ in sibling_logs
+            (rid, didx): step for rid, didx, step, _, _ in sibling_logs
+        }
+        # For the "Recommendation" column — what the step that sent this task
+        # picked as its recommendation (saved as action_type on its log).
+        action_by_index: Dict[tuple, Optional[str]] = {
+            (rid, didx): act for rid, didx, _, _, act in sibling_logs
+        }
+        prev_by_index: Dict[tuple, Optional[int]] = {
+            (rid, didx): prev for rid, didx, _, prev, _ in sibling_logs
         }
         entry_counts: Dict[tuple, int] = {}
         log_revision: Dict[tuple, int] = {}
-        for rid, didx, step, prev_didx in sibling_logs:
+        for rid, didx, step, prev_didx, _ in sibling_logs:
             own_from_step = step_by_index.get((rid, prev_didx)) if prev_didx else None
             if own_from_step != step:
                 entry_counts[(rid, step)] = entry_counts.get((rid, step), 0) + 1
@@ -316,10 +381,34 @@ def _enrich_task_logs(db: Session, logs: List[GMPApplicationLogs]) -> None:
                 if log.del_previous else None
             )
             log.revision = log_revision.get((log.gmp_record_id, log.del_index), 1)
+            log.from_recommendation = _sender_recommendation(
+                log, action_by_index, prev_by_index, step_by_index, log_revision
+            )
     else:
         for log in logs:
             log.from_step = None
             log.revision = 1
+            log.from_recommendation = None
+
+    # ── Documents — how many files are uploaded for this task's DTN ───────────
+    # Same rule as the Documents popup (ApplicationDocumentsPanel): every
+    # non-deleted upload for the DTN, whatever its entry type or category.
+    doc_dtns = {str(d) for d in dtns}
+    doc_count_by_dtn: Dict[str, int] = {}
+    if doc_dtns:
+        doc_rows = (
+            db.query(ApplicationDocument.db_dtn, func.count(ApplicationDocument.id))
+            .filter(
+                ApplicationDocument.db_dtn.in_(doc_dtns),
+                ApplicationDocument.is_deleted == 0,
+            )
+            .group_by(ApplicationDocument.db_dtn)
+            .all()
+        )
+        doc_count_by_dtn = {d: n for d, n in doc_rows}
+    for log in logs:
+        dtn = log.gmp_record.GMP_DTN if log.gmp_record else None
+        log.document_count = doc_count_by_dtn.get(str(dtn), 0) if dtn else 0
 
     # Resolve each task's owner from user_id → current username / name / alias.
     attach_assignee_info(db, logs)
