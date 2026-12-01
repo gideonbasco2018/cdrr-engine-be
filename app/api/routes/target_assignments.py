@@ -27,6 +27,9 @@ from app.schemas.target_assignment import (
     MemberCompletedTaskListResponse,
     InProgressYearMatrix,
     UnitSummaryItem,
+    ReleasedByWeek,
+    ReleasedTaskListResponse,
+    CompletedTaskListResponse,
 )
 
 router = APIRouter(
@@ -667,6 +670,110 @@ def get_all_units_in_progress_tasks(
         unit_ids=unit_ids,
         sort_by=sort_by,
         sort_dir=sort_dir,
+    )
+    total_pages = math.ceil(total / page_size) if total else 0
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "data": data,
+    }
+
+
+@router.get(
+    "/lead-assignments/all-teams/released-by-week",
+    response_model=ReleasedByWeek,
+)
+def get_released_by_week(
+    weeks: int = 12,
+    app_type: str | None = None,
+    entry_type: str | None = None,
+    credit: str = "all",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    _require_monitoring_access(current_user)
+    return crud_target_assignment.get_released_by_week(
+        db, weeks=weeks, app_type=app_type, entry_type=entry_type, credit=credit
+    )
+
+
+@router.get(
+    "/lead-assignments/all-teams/released-tasks",
+    response_model=ReleasedTaskListResponse,
+)
+def get_released_tasks(
+    page: int = 1,
+    page_size: int = 20,
+    weeks: int = 12,
+    week_start: str | None = None,
+    evaluator_id: str | None = None,
+    dtn: str | None = None,
+    app_type: str | None = None,
+    entry_type: str | None = None,
+    credit: str = "all",
+    sort_by: str | None = None,
+    sort_dir: str | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    _require_monitoring_access(current_user)
+    skip = (page - 1) * page_size
+    data, total = crud_target_assignment.get_released_tasks_paginated(
+        db,
+        skip=skip,
+        limit=page_size,
+        weeks=weeks,
+        week_start=week_start,
+        evaluator_id=evaluator_id,
+        dtn=dtn,
+        app_type=app_type,
+        entry_type=entry_type,
+        credit=credit,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+    )
+    total_pages = math.ceil(total / page_size) if total else 0
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "data": data,
+    }
+
+
+@router.get(
+    "/lead-assignments/all-teams/completed-tasks",
+    response_model=CompletedTaskListResponse,
+)
+def get_completed_tasks(
+    page: int = 1,
+    page_size: int = 20,
+    weeks: int = 12,
+    week_start: str | None = None,
+    user_id: str | None = None,
+    dtn: str | None = None,
+    app_type: str | None = None,
+    entry_type: str | None = None,
+    credit: str = "all",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    _require_monitoring_access(current_user)
+    skip = (page - 1) * page_size
+    data, total = crud_target_assignment.get_completed_tasks_paginated(
+        db,
+        skip=skip,
+        limit=page_size,
+        weeks=weeks,
+        week_start=week_start,
+        user_id=user_id,
+        dtn=dtn,
+        app_type=app_type,
+        entry_type=entry_type,
+        credit=credit,
     )
     total_pages = math.ceil(total / page_size) if total else 0
     return {

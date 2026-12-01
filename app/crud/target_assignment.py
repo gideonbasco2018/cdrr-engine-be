@@ -2298,3 +2298,471 @@ def _unit_id_list(unit_id: int | None, unit_ids: str | None) -> List[int]:
     if unit_id is not None:
         return [unit_id]
     return [int(v) for v in _split_multi(unit_ids) if v.isdigit()]
+
+
+# ── Released per week (monitoring) ──────────────────────────────────
+# An application counts as RELEASED when its releasing step is done
+# (same rule compute_application_progress uses for 100%). The release
+# date is the latest accomplished_date of that step.
+_RELEASE_STEPS = {"OD-RELEASING", "RELEASING OFFICER"}
+
+# Work stages. Everyone who handled one of these steps on a released
+# application gets credit for it (one credit per person per application).
+_STAGE_STEPS = {
+    "evaluator": {"QUALITY EVALUATION", "S&E"},
+    "checker": {"CHECKING", "S&E CHECKER"},
+    "supervisor": {"SUPERVISOR", "S&E SUPERVISOR", "PRSDD COMPLIANCE", "COMPLIANCE"},
+}
+_STEP_TO_STAGE = {
+    step: stage for stage, steps in _STAGE_STEPS.items() for step in steps
+}
+_STAGE_LABEL = {
+    "evaluator": "Evaluator",
+    "checker": "Checker",
+    "supervisor": "Supervisor",
+}
+_STAGE_ORDER = ["evaluator", "checker", "supervisor"]
+MAX_RELEASED_WEEKS = 52
+
+
+def _week_start(d: date) -> date:
+    return d - _timedelta(days=d.weekday())  # Monday
+
+
+def _chunks(items, size: int = 500):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def _released_window(weeks, week_start: str | None):
+    """(start_date, end_date_exclusive, [week start dates, oldest first])"""
+    if week_start:
+        ws = _parse_iso_day(week_start)
+        if ws:
+            ws = _week_start(ws)
+            return ws, ws + _timedelta(days=7), [ws]
+    try:
+        n = int(weeks or 12)
+    except (TypeError, ValueError):
+        n = 12
+    n = max(1, min(n, MAX_RELEASED_WEEKS))
+    this_week = _week_start(date.today())
+    first = this_week - _timedelta(days=7 * (n - 1))
+    starts = [first + _timedelta(days=7 * i) for i in range(n)]
+    return first, this_week + _timedelta(days=7), starts
+
+
+def _released_rows(db: Session, start: date, end: date) -> List[dict]:
+    status_expr = func.upper(func.trim(ApplicationLogs.application_status))
+    step_expr = func.upper(func.trim(ApplicationLogs.application_step))
+
+    rel = (
+        db.query(
+            ApplicationLogs.main_db_id.label("main_db_id"),
+            func.max(ApplicationLogs.accomplished_date).label("released_at"),
+        )
+        .filter(
+            step_expr.in_(_RELEASE_STEPS),
+            status_expr.in_(_DONE_STATUSES),
+            ApplicationLogs.accomplished_date.isnot(None),
+        )
+        .group_by(ApplicationLogs.main_db_id)
+        .subquery()
+    )
+
+    found = (
+        db.query(
+            rel.c.main_db_id,
+            rel.c.released_at,
+            MainDB.DB_DTN,
+            MainDB.DB_PROD_BR_NAME,
+            MainDB.DB_APP_TYPE,
+            MainDB.DB_ENTRY_TYPE,
+            MainDB.DB_DATE_RECEIVED_CENT,
+            getattr(MainDB, "DB_PROD_CLASS_PRESCRIP"),
+            getattr(MainDB, "DB_PROCESSING_TYPE"),
+        )
+        .select_from(rel)
+        .join(MainDB, MainDB.DB_ID == rel.c.main_db_id)
+        .filter(
+            rel.c.released_at >= _dt.combine(start, _time.min),
+            rel.c.released_at < _dt.combine(end, _time.min),
+        )
+        .all()
+    )
+
+    # Who handled which stage of each application. Logs are read oldest ->
+    # newest, so latest_of[main_id][stage] ends up as the latest person.
+    ids = [r[0] for r in found]
+    handlers_of: dict = defaultdict(dict)  # main_id -> {user_id: {stages}}
+    latest_of: dict = defaultdict(dict)  # main_id -> {stage: user_id}
+    for chunk in _chunks(ids):
+        logs = (
+            db.query(
+                ApplicationLogs.main_db_id,
+                ApplicationLogs.user_id,
+                step_expr,
+            )
+            .filter(
+                ApplicationLogs.main_db_id.in_(chunk),
+                step_expr.in_(list(_STEP_TO_STAGE.keys())),
+                ApplicationLogs.user_id.isnot(None),
+            )
+            .order_by(ApplicationLogs.main_db_id, ApplicationLogs.created_at.asc())
+            .all()
+        )
+        for main_id, uid, step in logs:
+            stage = _STEP_TO_STAGE.get((step or "").strip().upper())
+            if not stage:
+                continue
+            handlers_of[main_id].setdefault(uid, set()).add(stage)
+            latest_of[main_id][stage] = uid
+
+    user_ids = {uid for h in handlers_of.values() for uid in h}
+    names: dict = {}
+    for chunk in _chunks(list(user_ids)):
+        for u in db.query(User).filter(User.id.in_(chunk)).all():
+            names[u.id] = f"{u.first_name} {u.surname}".strip()
+
+    out = []
+    for (
+        main_id,
+        released_at,
+        dtn,
+        brand,
+        app_type,
+        entry_type,
+        received,
+        prod_class,
+        proc_type,
+    ) in found:
+        latest = latest_of.get(main_id, {})
+        ev_id = latest.get("evaluator")
+        received_day = _parse_iso_day(received)
+        out.append(
+            {
+                "main_db_id": main_id,
+                "dtn": dtn,
+                "brand_name": brand,
+                "released_at": released_at,
+                "handlers": handlers_of.get(main_id, {}),
+                "evaluator_id": ev_id,
+                "evaluator_name": names.get(ev_id) or "Unassigned",
+                "checker_name": names.get(latest.get("checker")),
+                "supervisor_name": names.get(latest.get("supervisor")),
+                "names": names,
+                "app_type": app_type,
+                "entry_type": entry_type or "ORIGINAL",
+                "prod_class_prescrip": prod_class,
+                "processing_type": proc_type,
+                "date_received_center": received,
+                "tat_days": (
+                    (released_at.date() - received_day).days if received_day else None
+                ),
+            }
+        )
+    return out
+
+
+def _filter_released(rows: List[dict], app_type=None, entry_type=None) -> List[dict]:
+    apps = {v.lower() for v in _split_multi(app_type)}
+    entries = {v.lower() for v in _split_multi(entry_type)}
+
+    def ok(r):
+        if apps and (r["app_type"] or "").strip().lower() not in apps:
+            return False
+        if entries and (r["entry_type"] or "").strip().lower() not in entries:
+            return False
+        return True
+
+    return [r for r in rows if ok(r)]
+
+
+def _credited(row: dict, credit: str | None) -> dict:
+    """{user_id: {stages}} credited for this release. `credit` is "all"
+    (everyone who handled it) or one stage name."""
+    stage = (credit or "all").lower()
+    if stage in _STAGE_STEPS:
+        return {u: s for u, s in row["handlers"].items() if stage in s}
+    return dict(row["handlers"])
+
+
+# ── "Current task" completions: tasks a person finished themselves ──
+def _completed_stage_steps(credit: str | None) -> List[str]:
+    stage = (credit or "all").lower()
+    if stage in _STAGE_STEPS:
+        return list(_STAGE_STEPS[stage])
+    return list(_STEP_TO_STAGE.keys())  # evaluator + checker + supervisor
+
+
+def _completed_query(db, start, end, credit, app_type, entry_type, *cols):
+    """ApplicationLogs rows where the OWNER of the row (user_id) finished
+    their own step (done status) inside [start, end)."""
+    status_expr = func.upper(func.trim(ApplicationLogs.application_status))
+    step_expr = func.upper(func.trim(ApplicationLogs.application_step))
+    q = (
+        db.query(*cols)
+        .select_from(ApplicationLogs)
+        .join(MainDB, ApplicationLogs.main_db_id == MainDB.DB_ID)
+        .filter(
+            ApplicationLogs.user_id.isnot(None),
+            status_expr.in_(_DONE_STATUSES),
+            step_expr.in_(_completed_stage_steps(credit)),
+            ApplicationLogs.accomplished_date.isnot(None),
+            ApplicationLogs.accomplished_date >= _dt.combine(start, _time.min),
+            ApplicationLogs.accomplished_date < _dt.combine(end, _time.min),
+        )
+    )
+    for clause in (
+        _multi_clause(MainDB.DB_APP_TYPE, app_type),
+        _multi_clause(MainDB.DB_ENTRY_TYPE, entry_type, null_as="ORIGINAL"),
+    ):
+        if clause is not None:
+            q = q.filter(clause)
+    return q
+
+
+def get_released_by_week(
+    db: Session,
+    weeks: int = 12,
+    app_type: str | None = None,
+    entry_type: str | None = None,
+    credit: str | None = "all",
+) -> dict:
+    start, end, week_starts = _released_window(weeks, None)
+    all_rows = _released_rows(db, start, end)
+
+    app_types = sorted(
+        {
+            (r["app_type"] or "").strip()
+            for r in all_rows
+            if (r["app_type"] or "").strip()
+        }
+    )
+    entry_types = sorted({(r["entry_type"] or "").strip() for r in all_rows})
+    rows = _filter_released(all_rows, app_type, entry_type)
+
+    keys = [w.isoformat() for w in week_starts]
+    week_totals = {k: 0 for k in keys}  # distinct released applications
+    completed_week_totals = {k: 0 for k in keys}
+    people: dict = {}
+
+    def _person(uid, name):
+        return people.setdefault(
+            uid,
+            {
+                "evaluator_id": uid,
+                "evaluator_name": name,
+                "roles": set(),
+                "counts": {},
+                "total": 0,
+                "completed_counts": {},
+                "completed_total": 0,
+            },
+        )
+
+    # ── Based on Application Released (dati) ──
+    for r in rows:
+        k = _week_start(r["released_at"].date()).isoformat()
+        if k not in week_totals:
+            continue
+        week_totals[k] += 1
+        credited = _credited(r, credit) or {None: set()}
+        for uid, stages in credited.items():
+            p = _person(
+                uid,
+                r["names"].get(uid, "Unknown") if uid is not None else "Unassigned",
+            )
+            p["roles"] |= stages
+            p["counts"][k] = p["counts"].get(k, 0) + 1
+            p["total"] += 1
+
+    # ── Based on current Task (bago) ──
+    done_rows = _completed_query(
+        db,
+        start,
+        end,
+        credit,
+        app_type,
+        entry_type,
+        ApplicationLogs.user_id,
+        ApplicationLogs.main_db_id,
+        ApplicationLogs.accomplished_date,
+    ).all()
+
+    extra_ids = {uid for uid, _, _ in done_rows if uid not in people}
+    extra_names: dict = {}
+    for chunk in _chunks(list(extra_ids)):
+        for u in db.query(User).filter(User.id.in_(chunk)).all():
+            extra_names[u.id] = f"{u.first_name} {u.surname}".strip()
+
+    seen = set()  # one credit per person per application per week
+    for uid, main_id, acc in done_rows:
+        k = _week_start(acc.date()).isoformat()
+        if k not in completed_week_totals or (uid, main_id, k) in seen:
+            continue
+        seen.add((uid, main_id, k))
+        p = _person(uid, extra_names.get(uid, "Unknown"))
+        p["completed_counts"][k] = p["completed_counts"].get(k, 0) + 1
+        p["completed_total"] += 1
+        completed_week_totals[k] += 1
+
+    evaluators = []
+    for p in sorted(
+        people.values(),
+        key=lambda e: (
+            e["evaluator_id"] is None,
+            -e["total"],
+            -e["completed_total"],
+            e["evaluator_name"],
+        ),
+    ):
+        p["roles"] = [_STAGE_LABEL[s] for s in _STAGE_ORDER if s in p["roles"]]
+        evaluators.append(p)
+
+    return {
+        "weeks": [
+            {"start": w.isoformat(), "end": (w + _timedelta(days=6)).isoformat()}
+            for w in week_starts
+        ],
+        "evaluators": evaluators,
+        "week_totals": week_totals,
+        "total": sum(week_totals.values()),
+        "completed_week_totals": completed_week_totals,
+        "completed_total": sum(completed_week_totals.values()),
+        "app_types": app_types,
+        "entry_types": entry_types,
+    }
+
+
+def get_released_tasks_paginated(
+    db: Session,
+    skip: int = 0,
+    limit: int = 20,
+    *,
+    weeks: int = 12,
+    week_start: str | None = None,
+    evaluator_id: str | None = None,  # "12", "12|15", or "none" (= Unassigned)
+    dtn: str | None = None,
+    app_type: str | None = None,
+    entry_type: str | None = None,
+    credit: str | None = "all",
+    sort_by: str | None = None,
+    sort_dir: str | None = None,
+):
+    start, end, _ = _released_window(weeks, week_start)
+    rows = _filter_released(_released_rows(db, start, end), app_type, entry_type)
+
+    if evaluator_id:
+        wanted = _split_multi(evaluator_id)
+        want_none = "none" in [w.lower() for w in wanted]
+        want_ids = {int(w) for w in wanted if w.isdigit()}
+
+        def match(r):
+            credited = _credited(r, credit)
+            if not credited:
+                return want_none
+            return any(u in want_ids for u in credited)
+
+        rows = [r for r in rows if match(r)]
+
+    if dtn:
+        q = dtn.strip().lower()
+        rows = [
+            r
+            for r in rows
+            if q in str(r["dtn"] or "").lower() or q in (r["brand_name"] or "").lower()
+        ]
+
+    sort_map = {
+        "released_at": lambda r: r["released_at"],
+        "dtn": lambda r: r["dtn"] or 0,
+        "evaluator": lambda r: (r["evaluator_name"] or "").lower(),
+        "tat_days": lambda r: r["tat_days"] if r["tat_days"] is not None else -1,
+        "app_type": lambda r: (r["app_type"] or "").lower(),
+    }
+    key = sort_map.get(sort_by or "released_at", sort_map["released_at"])
+    reverse = (sort_dir != "asc") if sort_by is None else (sort_dir == "desc")
+    rows.sort(key=key, reverse=reverse)
+
+    return rows[skip : skip + limit], len(rows)
+
+
+def get_completed_tasks_paginated(
+    db: Session,
+    skip: int = 0,
+    limit: int = 20,
+    *,
+    weeks: int = 12,
+    week_start: str | None = None,
+    user_id: str | None = None,  # "12", "12|15"
+    dtn: str | None = None,
+    app_type: str | None = None,
+    entry_type: str | None = None,
+    credit: str | None = "all",
+):
+    """Same rule as the 'current task' column of the matrix: one row per
+    (person, application, week)."""
+    start, end, _ = _released_window(weeks, week_start)
+    q = _completed_query(
+        db,
+        start,
+        end,
+        credit,
+        app_type,
+        entry_type,
+        ApplicationLogs.user_id,
+        ApplicationLogs.main_db_id,
+        ApplicationLogs.accomplished_date,
+        ApplicationLogs.application_step,
+        MainDB.DB_DTN,
+        MainDB.DB_PROD_BR_NAME,
+        MainDB.DB_APP_TYPE,
+        MainDB.DB_ENTRY_TYPE,
+        MainDB.DB_DATE_RECEIVED_CENT,
+        getattr(MainDB, "DB_PROD_CLASS_PRESCRIP"),
+        getattr(MainDB, "DB_PROCESSING_TYPE"),
+    )
+
+    ids = [int(v) for v in _split_multi(user_id) if v.isdigit()]
+    if ids:
+        q = q.filter(ApplicationLogs.user_id.in_(ids))
+    if dtn:
+        like = f"%{dtn.strip()}%"
+        q = q.filter(
+            or_(
+                func.cast(MainDB.DB_DTN, String).ilike(like),
+                MainDB.DB_PROD_BR_NAME.ilike(like),
+            )
+        )
+
+    best: dict = {}
+    for uid, main_id, acc, step, dtn_, brand, app, entry, recv, pc, pt in q.all():
+        key = (uid, main_id, _week_start(acc.date()))
+        if key not in best or acc > best[key]["completed_at"]:
+            best[key] = {
+                "main_db_id": main_id,
+                "dtn": dtn_,
+                "brand_name": brand,
+                "completed_at": acc,
+                "user_id": uid,
+                "step": step,
+                "app_type": app,
+                "entry_type": entry or "ORIGINAL",
+                "prod_class_prescrip": pc,
+                "processing_type": pt,
+                "date_received_center": recv,
+            }
+
+    rows = sorted(best.values(), key=lambda r: r["completed_at"], reverse=True)
+    total = len(rows)
+    page_rows = rows[skip : skip + limit]
+
+    names: dict = {}
+    uids = list({r["user_id"] for r in page_rows})
+    for u in db.query(User).filter(User.id.in_(uids)).all() if uids else []:
+        names[u.id] = f"{u.first_name} {u.surname}".strip()
+    for r in page_rows:
+        r["user_name"] = names.get(r["user_id"], "Unknown")
+
+    return page_rows, total
