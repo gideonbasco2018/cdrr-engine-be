@@ -2322,6 +2322,31 @@ _STAGE_LABEL = {
     "supervisor": "Supervisor",
 }
 _STAGE_ORDER = ["evaluator", "checker", "supervisor"]
+# Per-step labels (credit + badges are by STEP now, not by stage group)
+_STEP_LABEL = {
+    "S&E": "S&E",
+    "QUALITY EVALUATION": "Quality Evaluation",
+    "CHECKING": "Checking",
+    "S&E CHECKER": "S&E Checker",
+    "SUPERVISOR": "Supervisor",
+    "S&E SUPERVISOR": "S&E Supervisor",
+    "PRSDD COMPLIANCE": "PRSDD Compliance",
+    "COMPLIANCE": "Compliance",
+}
+_STEP_ORDER = list(_STEP_LABEL.keys())
+
+
+def _allowed_steps(credit: str | None) -> set:
+    """credit = "all" | "step:S&E" | (old) "evaluator"/"checker"/"supervisor"."""
+    c = (credit or "all").strip()
+    if c.lower().startswith("step:"):
+        s = c[5:].strip().upper()
+        return {s} if s in _STEP_LABEL else set()
+    if c.lower() in _STAGE_STEPS:
+        return set(_STAGE_STEPS[c.lower()])
+    return set(_STEP_TO_STAGE.keys())
+
+
 MAX_RELEASED_WEEKS = 52
 
 
@@ -2396,6 +2421,7 @@ def _released_rows(db: Session, start: date, end: date) -> List[dict]:
     ids = [r[0] for r in found]
     handlers_of: dict = defaultdict(dict)  # main_id -> {user_id: {stages}}
     latest_of: dict = defaultdict(dict)  # main_id -> {stage: user_id}
+    steps_of: dict = defaultdict(dict)  # main_id -> {user_id: {STEP, ...}}
     for chunk in _chunks(ids):
         logs = (
             db.query(
@@ -2417,6 +2443,7 @@ def _released_rows(db: Session, start: date, end: date) -> List[dict]:
                 continue
             handlers_of[main_id].setdefault(uid, set()).add(stage)
             latest_of[main_id][stage] = uid
+            steps_of[main_id].setdefault(uid, set()).add((step or "").strip().upper())
 
     user_ids = {uid for h in handlers_of.values() for uid in h}
     names: dict = {}
@@ -2446,6 +2473,7 @@ def _released_rows(db: Session, start: date, end: date) -> List[dict]:
                 "brand_name": brand,
                 "released_at": released_at,
                 "handlers": handlers_of.get(main_id, {}),
+                "handler_steps": steps_of.get(main_id, {}),
                 "evaluator_id": ev_id,
                 "evaluator_name": names.get(ev_id) or "Unassigned",
                 "checker_name": names.get(latest.get("checker")),
@@ -2479,20 +2507,20 @@ def _filter_released(rows: List[dict], app_type=None, entry_type=None) -> List[d
 
 
 def _credited(row: dict, credit: str | None) -> dict:
-    """{user_id: {stages}} credited for this release. `credit` is "all"
-    (everyone who handled it) or one stage name."""
-    stage = (credit or "all").lower()
-    if stage in _STAGE_STEPS:
-        return {u: s for u, s in row["handlers"].items() if stage in s}
-    return dict(row["handlers"])
+    """{user_id: {STEPS}} credited for this release, limited to the
+    steps allowed by `credit`."""
+    allowed = _allowed_steps(credit)
+    out = {}
+    for u, steps in row["handler_steps"].items():
+        hit = steps & allowed
+        if hit:
+            out[u] = hit
+    return out
 
 
 # ── "Current task" completions: tasks a person finished themselves ──
 def _completed_stage_steps(credit: str | None) -> List[str]:
-    stage = (credit or "all").lower()
-    if stage in _STAGE_STEPS:
-        return list(_STAGE_STEPS[stage])
-    return list(_STEP_TO_STAGE.keys())  # evaluator + checker + supervisor
+    return list(_allowed_steps(credit))
 
 
 def _completed_query(db, start, end, credit, app_type, entry_type, *cols):
@@ -2588,21 +2616,29 @@ def get_released_by_week(
         ApplicationLogs.user_id,
         ApplicationLogs.main_db_id,
         ApplicationLogs.accomplished_date,
+        func.upper(func.trim(ApplicationLogs.application_step)),
     ).all()
 
-    extra_ids = {uid for uid, _, _ in done_rows if uid not in people}
+    extra_ids = {r[0] for r in done_rows if r[0] not in people}
     extra_names: dict = {}
     for chunk in _chunks(list(extra_ids)):
         for u in db.query(User).filter(User.id.in_(chunk)).all():
             extra_names[u.id] = f"{u.first_name} {u.surname}".strip()
 
     seen = set()  # one credit per person per application per week
-    for uid, main_id, acc in done_rows:
+    for uid, main_id, acc, step in done_rows:
         k = _week_start(acc.date()).isoformat()
-        if k not in completed_week_totals or (uid, main_id, k) in seen:
+        if k not in completed_week_totals:
+            continue
+        p = _person(
+            uid,
+            extra_names.get(uid)
+            or (people.get(uid) or {}).get("evaluator_name", "Unknown"),
+        )
+        p["roles"].add(step)  # badge = the step they actually finished
+        if (uid, main_id, k) in seen:
             continue
         seen.add((uid, main_id, k))
-        p = _person(uid, extra_names.get(uid, "Unknown"))
         p["completed_counts"][k] = p["completed_counts"].get(k, 0) + 1
         p["completed_total"] += 1
         completed_week_totals[k] += 1
@@ -2617,7 +2653,7 @@ def get_released_by_week(
             e["evaluator_name"],
         ),
     ):
-        p["roles"] = [_STAGE_LABEL[s] for s in _STAGE_ORDER if s in p["roles"]]
+        p["roles"] = [_STEP_LABEL[s] for s in _STEP_ORDER if s in p["roles"]]
         evaluators.append(p)
 
     return {
