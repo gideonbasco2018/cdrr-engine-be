@@ -338,3 +338,78 @@ class InProgressYearMatrix(BaseModel):
     steps: List[str] = []  # all in-progress steps (NULL shown as Unspecified)
     grand_total: int
     units: List[YearMatrixUnit]
+
+
+# ── Released per week (monitoring) ──────────────────────────────────
+class ReleasedWeek(BaseModel):
+    start: str  # Monday, YYYY-MM-DD
+    end: str  # Sunday, YYYY-MM-DD
+
+
+class ReleasedEvaluatorRow(BaseModel):
+    evaluator_id: Optional[int] = None
+    evaluator_name: str
+    roles: List[str] = []
+    counts: Dict[str, int] = {}  # released: {week_start: n}
+    total: int = 0
+    completed_counts: Dict[str, int] = {}  # current task: {week_start: n}
+    completed_total: int = 0
+
+
+class ReleasedByWeek(BaseModel):
+    weeks: List[ReleasedWeek]
+    evaluators: List[ReleasedEvaluatorRow]
+    week_totals: Dict[str, int] = {}
+    total: int = 0
+    completed_week_totals: Dict[str, int] = {}
+    completed_total: int = 0
+    app_types: List[str] = []
+    entry_types: List[str] = []
+
+
+class ReleasedTaskOut(BaseModel):
+    main_db_id: int
+    dtn: Optional[int] = None
+    brand_name: Optional[str] = None
+    released_at: datetime
+    evaluator_id: Optional[int] = None
+    evaluator_name: str = "Unassigned"
+    checker_name: Optional[str] = None
+    supervisor_name: Optional[str] = None
+    app_type: Optional[str] = None
+    entry_type: Optional[str] = None
+    prod_class_prescrip: Optional[str] = None
+    processing_type: Optional[str] = None
+    date_received_center: Optional[str] = None
+    tat_days: Optional[int] = None
+
+
+class ReleasedTaskListResponse(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    data: List[ReleasedTaskOut]
+
+
+class CompletedTaskOut(BaseModel):
+    main_db_id: int
+    dtn: Optional[int] = None
+    brand_name: Optional[str] = None
+    completed_at: datetime
+    user_id: Optional[int] = None
+    user_name: str = "Unknown"
+    step: Optional[str] = None
+    app_type: Optional[str] = None
+    entry_type: Optional[str] = None
+    prod_class_prescrip: Optional[str] = None
+    processing_type: Optional[str] = None
+    date_received_center: Optional[str] = None
+
+
+class CompletedTaskListResponse(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    data: List[CompletedTaskOut]
