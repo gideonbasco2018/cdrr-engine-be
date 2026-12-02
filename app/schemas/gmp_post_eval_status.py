@@ -3,7 +3,7 @@
 
 from pydantic import BaseModel
 from typing import Optional, List
-from datetime import datetime
+from datetime import datetime, date
 
 
 class PostEvalStatusStepCount(BaseModel):
@@ -22,6 +22,10 @@ class PostEvalStatusSummaryResponse(BaseModel):
     workflow order."""
     breakdown: List[PostEvalStatusStepCount]
     total: int
+    # Released applications this user worked on — each application once, however
+    # many steps or times they handled it. Not part of `breakdown` / `total`,
+    # which only cover applications still moving.
+    released: int = 0
 
 
 class PostEvalStatusRow(BaseModel):
@@ -35,6 +39,8 @@ class PostEvalStatusRow(BaseModel):
     # completed, and says who sent it back. None means it moved forward and
     # current_step is what to show.
     return_reason: Optional[str] = None
+    # Only on rows of the 'released' list: the day the application was released.
+    released_date: Optional[date] = None
 
 
 class PostEvalStatusListResponse(BaseModel):

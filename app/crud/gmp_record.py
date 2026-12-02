@@ -157,7 +157,7 @@ GMP_ACTION_ROUTES: Dict[tuple, Optional[str]] = {
     # type — it used to redirect NFI issuance types on to FROO instead of
     # terminating (see resolve_next_step() below); that detour has been
     # removed.
-    ("OD Releasing", "Scanned, Stamped and Forwarded to AFO Records"): None,
+    ("OD Releasing", "Scanned, Stamped and Forwarded to ICTMD Records"): None,
 
     # Kept only so records already mid-FROO-detour (opened before this change
     # removed the redirect) can still be advanced back to the Evaluator and
@@ -166,8 +166,18 @@ GMP_ACTION_ROUTES: Dict[tuple, Optional[str]] = {
 }
 
 
+# Old wording of an action that was renamed. Still ACCEPTED (so a browser that has
+# not reloaded since the rename, or a draft saved under the old text, doesn't hit a
+# 400 in the middle of a release) but never OFFERED — gmp_actions_for_step reads
+# GMP_ACTION_ROUTES only, so the dropdown shows just the new name. Maps old -> new.
+GMP_ACTION_ALIASES: Dict[str, str] = {
+    "Scanned, Stamped and Forwarded to AFO Records": "Scanned, Stamped and Forwarded to ICTMD Records",
+}
+
+
 def resolve_next_step(current_step: str, action: str) -> Tuple[bool, Optional[str]]:
     """Returns (is_valid_route, next_step_label)."""
+    action = GMP_ACTION_ALIASES.get(action, action)
     route_key = (current_step, action)
     if route_key not in GMP_ACTION_ROUTES:
         return False, None

@@ -310,6 +310,7 @@ def get_post_eval_status_summary(
     return PostEvalStatusSummaryResponse(
         breakdown=breakdown,
         total=sum(b["count"] for b in breakdown),
+        released=crud_post_eval.get_released_count(db, username, user_id),
     )
 
 
@@ -325,7 +326,9 @@ def get_post_eval_status(
         None,
         description=(
             "Filter to one header chip: 'all' (default), 'returned' for every "
-            "return at once, or the exact label from /post-eval-status/summary "
+            "return at once, 'forward' for everything that moved on, 'released' "
+            "for the released applications you worked on, or the "
+            "exact label from /post-eval-status/summary "
             "(e.g. 'Returned by Checker', 'Checker')"
         ),
     ),
