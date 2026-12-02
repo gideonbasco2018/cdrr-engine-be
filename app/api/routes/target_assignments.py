@@ -30,6 +30,7 @@ from app.schemas.target_assignment import (
     ReleasedByWeek,
     ReleasedTaskListResponse,
     CompletedTaskListResponse,
+    CompletedSummary,
 )
 
 router = APIRouter(
@@ -758,6 +759,8 @@ def get_completed_tasks(
     app_type: str | None = None,
     entry_type: str | None = None,
     credit: str = "all",
+    action: str | None = None,
+    step: str | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -774,6 +777,8 @@ def get_completed_tasks(
         app_type=app_type,
         entry_type=entry_type,
         credit=credit,
+        action=action,
+        step=step,
     )
     total_pages = math.ceil(total / page_size) if total else 0
     return {
@@ -783,3 +788,29 @@ def get_completed_tasks(
         "total_pages": total_pages,
         "data": data,
     }
+
+
+@router.get(
+    "/lead-assignments/all-teams/completed-summary",
+    response_model=CompletedSummary,
+)
+def get_completed_summary(
+    weeks: int = 12,
+    week_start: str | None = None,
+    user_id: str | None = None,
+    app_type: str | None = None,
+    entry_type: str | None = None,
+    credit: str = "all",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    _require_monitoring_access(current_user)
+    return crud_target_assignment.get_completed_summary(
+        db,
+        weeks=weeks,
+        week_start=week_start,
+        user_id=user_id,
+        app_type=app_type,
+        entry_type=entry_type,
+        credit=credit,
+    )

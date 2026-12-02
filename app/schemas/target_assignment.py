@@ -400,6 +400,7 @@ class CompletedTaskOut(BaseModel):
     user_id: Optional[int] = None
     user_name: str = "Unknown"
     step: Optional[str] = None
+    action: Optional[str] = None
     app_type: Optional[str] = None
     entry_type: Optional[str] = None
     prod_class_prescrip: Optional[str] = None
@@ -413,3 +414,9 @@ class CompletedTaskListResponse(BaseModel):
     page_size: int
     total_pages: int
     data: List[CompletedTaskOut]
+
+
+class CompletedSummary(BaseModel):
+    total: int = 0
+    by_action: List[UnitSummaryItem] = []
+    by_step: List[UnitSummaryItem] = []

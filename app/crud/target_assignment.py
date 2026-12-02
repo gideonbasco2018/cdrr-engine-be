@@ -1,6 +1,6 @@
 # app/crud/target_assignment.py
 from datetime import date
-from sqlalchemy import func, or_, String, Integer
+from sqlalchemy import func, or_, not_, String, Integer
 from collections import defaultdict
 from typing import List, Optional
 from sqlalchemy.orm import Session
@@ -2347,6 +2347,74 @@ def _allowed_steps(credit: str | None) -> set:
     return set(_STEP_TO_STAGE.keys())
 
 
+# ── Credit rules shared by every "who did it" query ─────────────────
+# 1) Logs that came from a re-route / re-assign / transfer never count.
+# 2) For the S&E family only, the FIRST log of an application per step is
+#    the one that counts (the application may come back to S&E many times).
+_SE_FAMILY = {"S&E", "S&E SUPERVISOR", "S&E CHECKER"}
+# Empty = scan every text column of application_logs. Put exact column
+# names here (e.g. ("application_decision", "remarks")) to limit the scan.
+_REROUTE_COLUMNS: tuple = ()
+_REROUTE_KEYWORDS = (
+    "re-route",
+    "reroute",
+    "re-assign",
+    "reassign",
+    "transferred from",
+)
+
+
+def _reroute_clause():
+    """SQL clause that is true for a log row produced by a re-route /
+    re-assign / transfer."""
+    cols = []
+    for col in ApplicationLogs.__table__.columns:
+        if _REROUTE_COLUMNS:
+            if col.name in _REROUTE_COLUMNS:
+                cols.append(col)
+        elif isinstance(col.type, String):
+            cols.append(col)
+    conds = [
+        func.lower(func.coalesce(col, "")).like(f"%{kw}%")
+        for col in cols
+        for kw in _REROUTE_KEYWORDS
+    ]
+    return or_(*conds) if conds else None
+
+
+def _log_credit_filters(db: Session) -> list:
+    """Filters to add to any query over ApplicationLogs that decides who
+    gets credit for a step."""
+    step_u = func.upper(func.trim(ApplicationLogs.application_step))
+    rr = _reroute_clause()
+    filters = []
+    if rr is not None:
+        filters.append(not_(rr))
+
+    ranked_q = db.query(
+        ApplicationLogs.id.label("id"),
+        func.row_number()
+        .over(
+            partition_by=[ApplicationLogs.main_db_id, step_u],
+            order_by=[ApplicationLogs.created_at.asc(), ApplicationLogs.id.asc()],
+        )
+        .label("rn"),
+    ).filter(step_u.in_(_SE_FAMILY))
+    if rr is not None:
+        ranked_q = ranked_q.filter(not_(rr))
+    ranked = ranked_q.subquery()
+    first_ids = db.query(ranked.c.id).filter(ranked.c.rn == 1)
+
+    filters.append(
+        or_(
+            step_u.is_(None),
+            step_u.notin_(_SE_FAMILY),
+            ApplicationLogs.id.in_(first_ids),
+        )
+    )
+    return filters
+
+
 MAX_RELEASED_WEEKS = 52
 
 
@@ -2433,6 +2501,7 @@ def _released_rows(db: Session, start: date, end: date) -> List[dict]:
                 ApplicationLogs.main_db_id.in_(chunk),
                 step_expr.in_(list(_STEP_TO_STAGE.keys())),
                 ApplicationLogs.user_id.isnot(None),
+                *_log_credit_filters(db),
             )
             .order_by(ApplicationLogs.main_db_id, ApplicationLogs.created_at.asc())
             .all()
@@ -2539,6 +2608,7 @@ def _completed_query(db, start, end, credit, app_type, entry_type, *cols):
             ApplicationLogs.accomplished_date.isnot(None),
             ApplicationLogs.accomplished_date >= _dt.combine(start, _time.min),
             ApplicationLogs.accomplished_date < _dt.combine(end, _time.min),
+            *_log_credit_filters(db),
         )
     )
     for clause in (
@@ -2724,21 +2794,34 @@ def get_released_tasks_paginated(
     return rows[skip : skip + limit], len(rows)
 
 
-def get_completed_tasks_paginated(
+def _action_clause(action: str | None):
+    """Case-insensitive exact match on the log's action (application_decision).
+    "No action" also matches NULL / empty."""
+    values = [v.lower() for v in _split_multi(action)]
+    if not values:
+        return None
+    col = func.lower(func.trim(ApplicationLogs.application_decision))
+    conds = [col.in_(values)]
+    if "no action" in values:
+        conds += [ApplicationLogs.application_decision.is_(None), col == ""]
+    return or_(*conds)
+
+
+def _completed_dedup_rows(
     db: Session,
-    skip: int = 0,
-    limit: int = 20,
     *,
     weeks: int = 12,
     week_start: str | None = None,
-    user_id: str | None = None,  # "12", "12|15"
+    user_id: str | None = None,
     dtn: str | None = None,
     app_type: str | None = None,
     entry_type: str | None = None,
     credit: str | None = "all",
-):
-    """Same rule as the 'current task' column of the matrix: one row per
-    (person, application, week)."""
+    action: str | None = None,
+    step: str | None = None,
+) -> List[dict]:
+    """One row per (person, application, week) — the same rule as the
+    'current task' column of the matrix."""
     start, end, _ = _released_window(weeks, week_start)
     q = _completed_query(
         db,
@@ -2758,6 +2841,7 @@ def get_completed_tasks_paginated(
         MainDB.DB_DATE_RECEIVED_CENT,
         getattr(MainDB, "DB_PROD_CLASS_PRESCRIP"),
         getattr(MainDB, "DB_PROCESSING_TYPE"),
+        ApplicationLogs.application_decision,
     )
 
     ids = [int(v) for v in _split_multi(user_id) if v.isdigit()]
@@ -2771,9 +2855,30 @@ def get_completed_tasks_paginated(
                 MainDB.DB_PROD_BR_NAME.ilike(like),
             )
         )
+    action_c = _action_clause(action)
+    if action_c is not None:
+        q = q.filter(action_c)
+    step_c = _multi_clause(
+        ApplicationLogs.application_step, step, null_as="Unspecified"
+    )
+    if step_c is not None:
+        q = q.filter(step_c)
 
     best: dict = {}
-    for uid, main_id, acc, step, dtn_, brand, app, entry, recv, pc, pt in q.all():
+    for (
+        uid,
+        main_id,
+        acc,
+        step_,
+        dtn_,
+        brand,
+        app,
+        entry,
+        recv,
+        pc,
+        pt,
+        decision,
+    ) in q.all():
         key = (uid, main_id, _week_start(acc.date()))
         if key not in best or acc > best[key]["completed_at"]:
             best[key] = {
@@ -2782,23 +2887,95 @@ def get_completed_tasks_paginated(
                 "brand_name": brand,
                 "completed_at": acc,
                 "user_id": uid,
-                "step": step,
+                "step": step_,
+                "action": (decision or "").strip() or "No action",
                 "app_type": app,
                 "entry_type": entry or "ORIGINAL",
                 "prod_class_prescrip": pc,
                 "processing_type": pt,
                 "date_received_center": recv,
             }
+    return list(best.values())
 
-    rows = sorted(best.values(), key=lambda r: r["completed_at"], reverse=True)
+
+def get_completed_tasks_paginated(
+    db: Session,
+    skip: int = 0,
+    limit: int = 20,
+    *,
+    weeks: int = 12,
+    week_start: str | None = None,
+    user_id: str | None = None,  # "12", "12|15"
+    dtn: str | None = None,
+    app_type: str | None = None,
+    entry_type: str | None = None,
+    credit: str | None = "all",
+    action: str | None = None,  # "A|B"
+    step: str | None = None,  # "A|B"
+):
+    rows = _completed_dedup_rows(
+        db,
+        weeks=weeks,
+        week_start=week_start,
+        user_id=user_id,
+        dtn=dtn,
+        app_type=app_type,
+        entry_type=entry_type,
+        credit=credit,
+        action=action,
+        step=step,
+    )
+    rows.sort(key=lambda r: r["completed_at"], reverse=True)
     total = len(rows)
     page_rows = rows[skip : skip + limit]
 
     names: dict = {}
     uids = list({r["user_id"] for r in page_rows})
-    for u in db.query(User).filter(User.id.in_(uids)).all() if uids else []:
-        names[u.id] = f"{u.first_name} {u.surname}".strip()
+    if uids:
+        for u in db.query(User).filter(User.id.in_(uids)).all():
+            names[u.id] = f"{u.first_name} {u.surname}".strip()
     for r in page_rows:
         r["user_name"] = names.get(r["user_id"], "Unknown")
 
     return page_rows, total
+
+
+def get_completed_summary(
+    db: Session,
+    *,
+    weeks: int = 12,
+    week_start: str | None = None,
+    user_id: str | None = None,
+    app_type: str | None = None,
+    entry_type: str | None = None,
+    credit: str | None = "all",
+) -> dict:
+    """Counts per action and per step for the graphs. Depends only on the
+    clicked scope (not on search / action / step filters), so every bar
+    stays visible while one is selected."""
+    rows = _completed_dedup_rows(
+        db,
+        weeks=weeks,
+        week_start=week_start,
+        user_id=user_id,
+        app_type=app_type,
+        entry_type=entry_type,
+        credit=credit,
+    )
+    by_action: dict = defaultdict(int)
+    by_step: dict = defaultdict(int)
+    for r in rows:
+        by_action[r["action"]] += 1
+        by_step[(r["step"] or "").strip() or "Unspecified"] += 1
+
+    def _sorted(d):
+        return [
+            {"label": k, "count": v}
+            for k, v in sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+
+    return {
+        "total": len(rows),
+        "by_action": _sorted(by_action),
+        "by_step": _sorted(by_step),
+    }
