@@ -761,6 +761,7 @@ def get_completed_tasks(
     credit: str = "all",
     action: str | None = None,
     step: str | None = None,
+    day: str | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -779,6 +780,7 @@ def get_completed_tasks(
         credit=credit,
         action=action,
         step=step,
+        day=day,
     )
     total_pages = math.ceil(total / page_size) if total else 0
     return {

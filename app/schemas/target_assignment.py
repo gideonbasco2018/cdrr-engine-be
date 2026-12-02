@@ -434,3 +434,4 @@ class CompletedSummary(BaseModel):
     by_action: List[UnitSummaryItem] = []
     by_step: List[UnitSummaryItem] = []
     duplicates: List[DuplicateUserGroup] = []
+    daily_counts: List[CompletedDailyCount] = []
