@@ -27,10 +27,16 @@ from app.crud.gmp_record import GMP_LOG_STEPS
 
 GROUP_RETURNED = "returned"
 GROUP_FORWARD = "forward"
+GROUP_RELEASED = "released"
 
 # `bucket` values get_rows accepts beyond an exact label match.
 BUCKET_ALL = "all"
 BUCKET_RETURNED = "returned"
+BUCKET_FORWARD = "forward"
+# Not a filter over the active set like the others: lists the user's RELEASED
+# applications (see get_released_rows). The GMPRecord / log rows it reads are the
+# same ones get_released_count counts.
+BUCKET_RELEASED = "released"
 
 # Workflow order, so the "Moved forward" chips read the way an application
 # actually travels (Checker → QA Admin → …) instead of alphabetically.
@@ -134,6 +140,106 @@ def _latest_completed_meta(db: Session, record_ids) -> Dict[int, Tuple[str, str,
         .all()
     )
     return {rid: (step, decision, action) for rid, step, decision, action in rows}
+
+
+def _released_record_query(db: Session, username: Optional[str], user_id: Optional[int]):
+    """Released applications this user worked on, one row per APPLICATION —
+    (GMP_ID, GMP_DTN, GMP_LTO_COMPANY, GMP_RELEASED_DATE), newest release first.
+    Shared by get_released_count and get_released_rows so the badge number and
+    the list under it can never disagree.
+
+    "Worked on" = they finished a step on it (a COMPLETED log, or a RELEASED one
+    for OD Releasing's own final action — see completion_status in advance_step,
+    app/crud/gmp_logs.py). "Released" follows the analytics rule
+    (_released_case in app/crud/gmp_analytics.py): status RELEASED or COMPLETED,
+    which also covers applications closed with Close Task (Final). Only
+    applications that left the workflow count (GMP_CURRENT_STEP is NULL), so a
+    Disapproved one, or one that is still moving, never does. Primary ('-01')
+    reference numbers only, same guard as _my_active_record_ids.
+    """
+    return (
+        db.query(
+            GMPRecord.GMP_ID,
+            GMPRecord.GMP_DTN,
+            GMPRecord.GMP_LTO_COMPANY,
+            GMPRecord.GMP_RELEASED_DATE,
+        )
+        .join(GMPApplicationLogs, GMPApplicationLogs.gmp_record_id == GMPRecord.GMP_ID)
+        .filter(
+            _assignee_match(username, user_id),
+            GMPApplicationLogs.application_status.in_(["COMPLETED", "RELEASED"]),
+            GMPRecord.GMP_CURRENT_STEP.is_(None),
+            func.upper(GMPRecord.GMP_APP_STATUS).in_(["RELEASED", "COMPLETED"]),
+            or_(GMPRecord.GMP_REFERENCE_NO.is_(None), GMPRecord.GMP_REFERENCE_NO.like("%-01")),
+        )
+        .distinct()
+        .order_by(GMPRecord.GMP_RELEASED_DATE.desc(), GMPRecord.GMP_ID.desc())
+    )
+
+
+def get_released_count(
+    db: Session, username: Optional[str], user_id: Optional[int] = None
+) -> int:
+    """How many released applications this user worked on — each application
+    counted ONCE, however many steps they handled it at or how many times it
+    passed through them (a user with 3 released applications gets 3, not the
+    number of log rows). Rules: see _released_record_query."""
+    return _released_record_query(db, username, user_id).count()
+
+
+def get_released_rows(
+    db: Session,
+    username: Optional[str],
+    user_id: Optional[int] = None,
+    page: int = 1,
+    page_size: int = 10,
+) -> dict:
+    """One row per released application (never per log), newest release first —
+    the list behind the Released badge. Same shape as get_rows; `your_step` /
+    `completed_date` are this user's most recent finished step on it, and
+    `released_date` is when it was released."""
+    page = max(1, page)
+    page_size = max(1, min(50, page_size))
+
+    records = _released_record_query(db, username, user_id).all()
+    total = len(records)
+    total_pages = max(1, math.ceil(total / page_size))
+    start = (page - 1) * page_size
+    window = records[start : start + page_size]
+
+    # This user's latest finished log per record on the page — highest del_index
+    # first, setdefault keeps that one (same trick as _resolve).
+    mine: Dict[int, GMPApplicationLogs] = {}
+    if window:
+        logs = (
+            db.query(GMPApplicationLogs)
+            .filter(
+                GMPApplicationLogs.gmp_record_id.in_([r[0] for r in window]),
+                _assignee_match(username, user_id),
+                GMPApplicationLogs.application_status.in_(["COMPLETED", "RELEASED"]),
+            )
+            .order_by(GMPApplicationLogs.gmp_record_id, GMPApplicationLogs.del_index.desc())
+            .all()
+        )
+        for log in logs:
+            mine.setdefault(log.gmp_record_id, log)
+
+    rows = []
+    for gmp_id, dtn, company, released_date in window:
+        log = mine.get(gmp_id)
+        rows.append({
+            "gmp_id": gmp_id,
+            "dtn": str(dtn) if dtn is not None else None,
+            "lto_company": company,
+            "your_step": log.application_step if log else None,
+            "completed_date": log.accomplished_date if log else None,
+            "current_step": None,
+            "return_reason": None,
+            "released_date": released_date,
+            "label": "Released",
+            "group": GROUP_RELEASED,
+        })
+    return {"rows": rows, "total": total, "total_pages": total_pages, "page": page}
 
 
 def _return_label(
@@ -248,12 +354,15 @@ def _resolve(db: Session, username: Optional[str], user_id: Optional[int]) -> Li
 
 def _matches(row: dict, bucket: Optional[str]) -> bool:
     """Whether a resolved row belongs under `bucket` — "all"/None for
-    everything, "returned" for every return at once, otherwise an exact match
+    everything, "returned" for every return at once, "forward" for everything
+    that moved on (every row that is not a return), otherwise an exact match
     on the label get_step_breakdown handed out."""
     if not bucket or bucket == BUCKET_ALL:
         return True
     if bucket == BUCKET_RETURNED:
         return row["is_return"]
+    if bucket == BUCKET_FORWARD:
+        return not row["is_return"]
     return row["label"] == bucket
 
 
@@ -364,6 +473,9 @@ def get_rows(
     it would be worse than the extra ids in memory: the set is only "what I
     finished that is still moving", never the whole table.
     """
+    if bucket == BUCKET_RELEASED:
+        return get_released_rows(db, username, user_id, page=page, page_size=page_size)
+
     page = max(1, page)
     page_size = max(1, min(50, page_size))
 
