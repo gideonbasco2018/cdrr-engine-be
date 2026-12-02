@@ -416,7 +416,21 @@ class CompletedTaskListResponse(BaseModel):
     data: List[CompletedTaskOut]
 
 
+class DuplicateDtnItem(BaseModel):
+    dtn: Optional[int] = None
+    brand_name: Optional[str] = None
+    count: int
+
+
+class DuplicateUserGroup(BaseModel):
+    user_id: Optional[int] = None
+    user_name: str = "Unknown"
+    total_logs: int = 0
+    items: List[DuplicateDtnItem] = []
+
+
 class CompletedSummary(BaseModel):
     total: int = 0
     by_action: List[UnitSummaryItem] = []
     by_step: List[UnitSummaryItem] = []
+    duplicates: List[DuplicateUserGroup] = []

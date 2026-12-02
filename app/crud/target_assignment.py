@@ -2340,8 +2340,8 @@ def _allowed_steps(credit: str | None) -> set:
     """credit = "all" | "step:S&E" | (old) "evaluator"/"checker"/"supervisor"."""
     c = (credit or "all").strip()
     if c.lower().startswith("step:"):
-        s = c[5:].strip().upper()
-        return {s} if s in _STEP_LABEL else set()
+        wanted = {s.strip().upper() for s in c[5:].split("|") if s.strip()}
+        return {s for s in wanted if s in _STEP_LABEL}
     if c.lower() in _STAGE_STEPS:
         return set(_STAGE_STEPS[c.lower()])
     return set(_STEP_TO_STAGE.keys())
@@ -2382,14 +2382,24 @@ def _reroute_clause():
     return or_(*conds) if conds else None
 
 
-def _log_credit_filters(db: Session) -> list:
+def _log_credit_filters(db: Session, first_se_only: bool = True) -> list:
     """Filters to add to any query over ApplicationLogs that decides who
-    gets credit for a step."""
+    gets credit for a step.
+
+    first_se_only=True  -> S&E family counts only the FIRST log per
+                           application per step (used by "Released").
+    first_se_only=False -> every S&E-family log counts (used by
+                           "Based on current Task").
+    Re-route / re-assign / transfer logs are excluded in both modes.
+    """
     step_u = func.upper(func.trim(ApplicationLogs.application_step))
     rr = _reroute_clause()
     filters = []
     if rr is not None:
         filters.append(not_(rr))
+
+    if not first_se_only:
+        return filters
 
     ranked_q = db.query(
         ApplicationLogs.id.label("id"),
@@ -2608,7 +2618,7 @@ def _completed_query(db, start, end, credit, app_type, entry_type, *cols):
             ApplicationLogs.accomplished_date.isnot(None),
             ApplicationLogs.accomplished_date >= _dt.combine(start, _time.min),
             ApplicationLogs.accomplished_date < _dt.combine(end, _time.min),
-            *_log_credit_filters(db),
+            *_log_credit_filters(db, first_se_only=False),
         )
     )
     for clause in (
@@ -2695,7 +2705,8 @@ def get_released_by_week(
         for u in db.query(User).filter(User.id.in_(chunk)).all():
             extra_names[u.id] = f"{u.first_name} {u.surname}".strip()
 
-    seen = set()  # one credit per person per application per week
+    # Every finished log counts, so an application that comes back to
+    # the same person (S&E twice in one week) is counted each time.
     for uid, main_id, acc, step in done_rows:
         k = _week_start(acc.date()).isoformat()
         if k not in completed_week_totals:
@@ -2706,9 +2717,6 @@ def get_released_by_week(
             or (people.get(uid) or {}).get("evaluator_name", "Unknown"),
         )
         p["roles"].add(step)  # badge = the step they actually finished
-        if (uid, main_id, k) in seen:
-            continue
-        seen.add((uid, main_id, k))
         p["completed_counts"][k] = p["completed_counts"].get(k, 0) + 1
         p["completed_total"] += 1
         completed_week_totals[k] += 1
@@ -2864,7 +2872,7 @@ def _completed_dedup_rows(
     if step_c is not None:
         q = q.filter(step_c)
 
-    best: dict = {}
+    out: List[dict] = []
     for (
         uid,
         main_id,
@@ -2879,9 +2887,8 @@ def _completed_dedup_rows(
         pt,
         decision,
     ) in q.all():
-        key = (uid, main_id, _week_start(acc.date()))
-        if key not in best or acc > best[key]["completed_at"]:
-            best[key] = {
+        out.append(
+            {
                 "main_db_id": main_id,
                 "dtn": dtn_,
                 "brand_name": brand,
@@ -2895,7 +2902,8 @@ def _completed_dedup_rows(
                 "processing_type": pt,
                 "date_received_center": recv,
             }
-    return list(best.values())
+        )
+    return out
 
 
 def get_completed_tasks_paginated(
@@ -2974,8 +2982,42 @@ def get_completed_summary(
             for k, v in sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))
         ]
 
+    # Per PERSON: applications where that person has more than one
+    # finished log in this scope.
+    per_user_app: dict = {}
+    for r in rows:
+        a = per_user_app.setdefault(
+            (r["user_id"], r["main_db_id"]),
+            {"dtn": r["dtn"], "brand_name": r["brand_name"], "count": 0},
+        )
+        a["count"] += 1
+
+    by_user: dict = defaultdict(list)
+    for (uid, _main_id), a in per_user_app.items():
+        if a["count"] > 1:
+            by_user[uid].append(a)
+
+    names: dict = {}
+    if by_user:
+        for u in db.query(User).filter(User.id.in_(list(by_user.keys()))).all():
+            names[u.id] = f"{u.first_name} {u.surname}".strip()
+
+    duplicates = []
+    for uid, items in by_user.items():
+        items.sort(key=lambda a: (-a["count"], a["dtn"] or 0))
+        duplicates.append(
+            {
+                "user_id": uid,
+                "user_name": names.get(uid, "Unknown"),
+                "total_logs": sum(a["count"] for a in items),
+                "items": items,
+            }
+        )
+    duplicates.sort(key=lambda g: (-g["total_logs"], g["user_name"]))
+
     return {
         "total": len(rows),
         "by_action": _sorted(by_action),
         "by_step": _sorted(by_step),
+        "duplicates": duplicates,
     }
