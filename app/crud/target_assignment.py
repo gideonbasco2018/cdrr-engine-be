@@ -2827,6 +2827,7 @@ def _completed_dedup_rows(
     credit: str | None = "all",
     action: str | None = None,
     step: str | None = None,
+    day: str | None = None,
 ) -> List[dict]:
     """One row per (person, application, week) — the same rule as the
     'current task' column of the matrix."""
@@ -2903,6 +2904,9 @@ def _completed_dedup_rows(
                 "date_received_center": recv,
             }
         )
+    day_c = _parse_iso_day(day)
+    if day_c:
+        out = [r for r in out if r["completed_at"].date() == day_c]
     return out
 
 
@@ -2920,6 +2924,7 @@ def get_completed_tasks_paginated(
     credit: str | None = "all",
     action: str | None = None,  # "A|B"
     step: str | None = None,  # "A|B"
+    day: str | None = None,  # "YYYY-MM-DD"
 ):
     rows = _completed_dedup_rows(
         db,
@@ -2932,6 +2937,7 @@ def get_completed_tasks_paginated(
         credit=credit,
         action=action,
         step=step,
+        day=day,
     )
     rows.sort(key=lambda r: r["completed_at"], reverse=True)
     total = len(rows)
@@ -2972,9 +2978,11 @@ def get_completed_summary(
     )
     by_action: dict = defaultdict(int)
     by_step: dict = defaultdict(int)
+    by_day: dict = defaultdict(int)
     for r in rows:
         by_action[r["action"]] += 1
         by_step[(r["step"] or "").strip() or "Unspecified"] += 1
+        by_day[r["completed_at"].date().isoformat()] += 1
 
     def _sorted(d):
         return [
@@ -3020,4 +3028,5 @@ def get_completed_summary(
         "by_action": _sorted(by_action),
         "by_step": _sorted(by_step),
         "duplicates": duplicates,
+        "daily_counts": [{"day": d, "count": c} for d, c in sorted(by_day.items())],
     }
