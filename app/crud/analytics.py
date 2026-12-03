@@ -1628,6 +1628,49 @@ def _valid_date_cond(col):
     )
 
 
+# ── 5d. In Progress "as of" comparison (one received year) ────
+def get_analytics_in_progress_as_of(
+    db: Session,
+    year: int,
+    date_a,
+    date_b,
+) -> dict:
+    """
+    How many applications received in `year` were still pending on each date.
+
+    There is no status history, so "pending on D" is rebuilt from release dates:
+      received on or before D, AND
+      (status is IN PROGRESS now, OR COMPLETED with a valid release date after D)
+
+    For D = today this matches the In Progress column of the Year Summary
+    (as long as no record has a received date in the future).
+    """
+    rec = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
+    rel = func.str_to_date(func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d")
+    rec_valid = _valid_date_cond(MainDB.DB_DATE_RECEIVED_CENT)
+    rel_valid = _valid_date_cond(MainDB.DB_DATE_RELEASED)
+
+    def count_as_of(d) -> int:
+        pending = or_(
+            _is_in_progress(),
+            and_(_is_completed(), rel_valid, rel > d),
+        )
+        return int(
+            db.query(func.count(MainDB.DB_ID))
+            .filter(rec_valid, func.year(rec) == int(year), rec <= d, pending)
+            .scalar()
+            or 0
+        )
+
+    return {
+        "year": int(year),
+        "date_a": str(date_a),
+        "date_b": str(date_b),
+        "a": count_as_of(date_a),
+        "b": count_as_of(date_b),
+    }
+
+
 def _quality_exprs():
     """(rec_ok, rel_ok, doc_ok, expects, expects_doc, complete, ref_year)."""
     rec_date = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
