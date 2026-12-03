@@ -528,6 +528,10 @@ class GMPRecordResponse(GMPRecordBase):
     # Username on the latest Evaluator-step log — set
     # per page in get_gmp_records; None when the record never reached Evaluator.
     latest_evaluator: Optional[str] = None
+    # Latest recommendation on this application and the step that gave it — set
+    # per page in get_gmp_records for the Queue's "Recommendation" column.
+    latest_recommendation: Optional[str] = None
+    latest_recommendation_by: Optional[str] = None
     # Non-deleted documents uploaded for this record's DTN — set per page in
     # get_gmp_records for the Queue's "Documents" column; 0 elsewhere.
     document_count: int = 0

@@ -157,7 +157,7 @@ GMP_ACTION_ROUTES: Dict[tuple, Optional[str]] = {
     # type — it used to redirect NFI issuance types on to FROO instead of
     # terminating (see resolve_next_step() below); that detour has been
     # removed.
-    ("OD Releasing", "Scanned, Stamped and Forwarded to ICTMD Records"): None,
+    ("OD Releasing", "Stamped and Forwarded to ICTMD Records"): None,
 
     # Kept only so records already mid-FROO-detour (opened before this change
     # removed the redirect) can still be advanced back to the Evaluator and
@@ -171,7 +171,8 @@ GMP_ACTION_ROUTES: Dict[tuple, Optional[str]] = {
 # 400 in the middle of a release) but never OFFERED — gmp_actions_for_step reads
 # GMP_ACTION_ROUTES only, so the dropdown shows just the new name. Maps old -> new.
 GMP_ACTION_ALIASES: Dict[str, str] = {
-    "Scanned, Stamped and Forwarded to AFO Records": "Scanned, Stamped and Forwarded to ICTMD Records",
+    "Scanned, Stamped and Forwarded to AFO Records":   "Stamped and Forwarded to ICTMD Records",
+    "Scanned, Stamped and Forwarded to ICTMD Records": "Stamped and Forwarded to ICTMD Records",
 }
 
 
@@ -462,6 +463,7 @@ def get_gmp_records(
     type_of_issuance  = filters.get("type_of_issuance")
     current_step      = filters.get("current_step")
     evaluator         = filters.get("evaluator")
+    holder_user_id    = filters.get("holder_user_id")
     dtn               = filters.get("dtn")
     dtns              = filters.get("dtns")
     related_dtn       = filters.get("related_dtn")
@@ -570,6 +572,17 @@ def get_gmp_records(
         query = query.filter(GMPRecord.GMP_CURRENT_STEP == current_step)
     if evaluator:
         query = query.filter(GMPRecord.GMP_EVALUATOR.like(f"%{evaluator}%"))
+    # "Held by": applications whose OPEN task (IN PROGRESS) is with this person
+    # (by user id). With a step picked too, it must be that step's task — one
+    # person can hold open tasks at several steps.
+    if holder_user_id:
+        open_by_holder = db.query(GMPApplicationLogs.gmp_record_id).filter(
+            GMPApplicationLogs.application_status == "IN PROGRESS",
+            GMPApplicationLogs.user_id == holder_user_id,
+        )
+        if current_step:
+            open_by_holder = open_by_holder.filter(GMPApplicationLogs.application_step == current_step)
+        query = query.filter(GMPRecord.GMP_ID.in_(open_by_holder))
 
     if dtns and len(dtns) > 0:
         query = query.filter(GMPRecord.GMP_DTN.in_(dtns))
@@ -825,9 +838,17 @@ def get_gmp_records(
         ):
             doc_count_by_dtn[dtn_str] = n
 
+    # "Recommendation" column — latest recommendation + the step that gave it
+    # (lazy import: gmp_logs imports this module at load time).
+    from app.crud import gmp_logs as _gmp_logs
+    recommendation_by_record = _gmp_logs.get_latest_recommendations(db, record_ids)
+
     for r in records:
         r.all_issuances = issuances_by_dtn.get(r.GMP_DTN, [])
         r.latest_evaluator = evaluator_by_record.get(r.GMP_ID)
+        _rec = recommendation_by_record.get(r.GMP_ID)
+        r.latest_recommendation = _rec["text"] if _rec else None
+        r.latest_recommendation_by = _rec["by"] if _rec else None
         r.document_count = doc_count_by_dtn.get(str(r.GMP_DTN), 0) if r.GMP_DTN else 0
         if not r.GMP_RELATED_DTN and r.GMP_DTN in related_dtn_by_dtn:
             r.GMP_RELATED_DTN = related_dtn_by_dtn[r.GMP_DTN]
@@ -1405,6 +1426,47 @@ def bulk_delete_gmp_records(db: Session, record_ids: List[int]) -> int:
         db.rollback()
         print(f"Error bulk deleting GMP records: {e}")
         return 0
+
+
+# ── Who holds open tasks (for the Queue's "Held by" filter) ───────────────────
+def get_gmp_step_holders(db: Session, step: Optional[str] = None) -> list:
+    """People who hold at least one open (IN PROGRESS) task, with how many
+    applications each holds — per step, so one person can appear once for each
+    step they hold. Optionally limited to one step. Keyed on the user id."""
+    from app.models.user import User
+    q = (
+        db.query(
+            GMPApplicationLogs.user_id,
+            GMPApplicationLogs.application_step,
+            func.count(func.distinct(GMPApplicationLogs.gmp_record_id)).label("n"),
+        )
+        .join(GMPRecord, GMPRecord.GMP_ID == GMPApplicationLogs.gmp_record_id)
+        .filter(
+            GMPApplicationLogs.application_status == "IN PROGRESS",
+            GMPApplicationLogs.user_id.isnot(None),
+            or_(GMPRecord.GMP_TRASH.is_(None), GMPRecord.GMP_TRASH != "deleted"),
+        )
+    )
+    if step:
+        q = q.filter(GMPApplicationLogs.application_step == step)
+    rows = q.group_by(GMPApplicationLogs.user_id, GMPApplicationLogs.application_step).all()
+    users = {
+        u.id: u for u in db.query(User).filter(User.id.in_({r[0] for r in rows})).all()
+    } if rows else {}
+    out = []
+    for user_id, application_step, n in rows:
+        u = users.get(user_id)
+        full = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'surname', '') or ''}".strip()
+        out.append({
+            "user_id": user_id,
+            "step": application_step,
+            "count": int(n),
+            "username": getattr(u, "username", None),
+            "full_name": full or None,
+            "alias": getattr(u, "alias", None),
+        })
+    out.sort(key=lambda x: ((x["full_name"] or x["username"] or "").lower(), x["step"] or ""))
+    return out
 
 
 # ── Evaluator filter options ──────────────────────────────────────────────────
