@@ -294,6 +294,62 @@ def _sender_recommendation(
     return None
 
 
+def get_latest_recommendations(db: Session, record_ids) -> Dict[int, Dict[str, Optional[str]]]:
+    """For the Queue's "Recommendation" column: the latest recommendation on each
+    application, and which step gave it. Same wording as the Tasks page column.
+
+    Newest log first:
+      - open tasks (IN PROGRESS, nothing picked yet) are skipped — they are the
+        step that has not decided yet
+      - reassign / reroute rows (bookkeeping) are skipped
+      - the first log with a real recommendation wins
+      - a Decking visit with none -> New Deck / Redeck (which visit it was)
+      - anything else with none -> no recommendation (never reach past it to an
+        older step's value, which would be out of date)
+    Applications with no logs (not decked yet) are left out."""
+    ids = {i for i in record_ids if i}
+    if not ids:
+        return {}
+    rows = (
+        db.query(
+            GMPApplicationLogs.gmp_record_id, GMPApplicationLogs.del_index,
+            GMPApplicationLogs.application_step, GMPApplicationLogs.del_previous,
+            GMPApplicationLogs.action_type, GMPApplicationLogs.application_status,
+        )
+        .filter(GMPApplicationLogs.gmp_record_id.in_(ids))
+        .order_by(GMPApplicationLogs.gmp_record_id, GMPApplicationLogs.del_index)
+        .all()
+    )
+    by_record: Dict[int, list] = {}
+    for r in rows:
+        by_record.setdefault(r[0], []).append(r)
+
+    out: Dict[int, Dict[str, Optional[str]]] = {}
+    for rid, logs in by_record.items():
+        step_of = {l[1]: l[2] for l in logs}
+        # Which Decking visit each Decking log is (1st = New Deck, later = Redeck):
+        # a visit starts when the log before it was not Decking.
+        visit, n = {}, 0
+        for l in logs:
+            if l[2] == "Decking":
+                if not l[3] or step_of.get(l[3]) != "Decking":
+                    n += 1
+                visit[l[1]] = n
+        for l in reversed(logs):
+            _, didx, step, _prev, act, status = l
+            if act in _NON_RECOMMENDATION_ACTIONS:
+                continue
+            if act:
+                out[rid] = {"text": act, "by": step}
+                break
+            if status == "IN PROGRESS" and step != "Decking":
+                continue
+            if step == "Decking":
+                out[rid] = {"text": _deck_label(visit.get(didx)), "by": step}
+            break
+    return out
+
+
 def _enrich_task_logs(db: Session, logs: List[GMPApplicationLogs]) -> None:
     """Attach the extra, non-persisted info the Tasks page needs to each log:
     all_issuance_types, from_step, revision and the assignee's live name/alias.

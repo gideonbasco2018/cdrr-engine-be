@@ -146,6 +146,7 @@ def export_filtered_records(
     type_of_issuance: Optional[str] = Query(None),
     current_step: Optional[str] = Query(None),
     evaluator: Optional[str] = Query(None),
+    holder_user_id: Optional[int] = Query(None, description="Only applications whose open task is held by this user id"),
     dtn: Optional[int] = Query(None),
     related_dtn: Optional[str] = Query(None),
     lto_company: Optional[str] = Query(None),
@@ -196,7 +197,7 @@ def export_filtered_records(
         "tab": tab, "view": view, "duplicates_only": duplicates_only, "app_status": app_status, "est_category": est_category,
         "pics_nonpics": pics_nonpics, "transaction_type": transaction_type,
         "type_of_issuance": type_of_issuance, "current_step": current_step,
-        "evaluator": evaluator, "dtn": dtn,
+        "evaluator": evaluator, "holder_user_id": holder_user_id, "dtn": dtn,
         "dtns": parsed_dtns if parsed_dtns else None,
         "related_dtn": related_dtn,
         "lto_company": lto_company,
@@ -369,6 +370,7 @@ def get_gmp_queue(
     type_of_issuance: Optional[str] = Query(None),
     current_step: Optional[str] = Query(None),
     evaluator: Optional[str] = Query(None),
+    holder_user_id: Optional[int] = Query(None, description="Only applications whose open task is held by this user id"),
     dtn: Optional[int] = Query(None),
     related_dtn: Optional[str] = Query(None),
     lto_company: Optional[str] = Query(None),
@@ -417,7 +419,7 @@ def get_gmp_queue(
         "tab": tab, "view": view, "duplicates_only": duplicates_only, "app_status": app_status, "est_category": est_category,
         "pics_nonpics": pics_nonpics, "transaction_type": transaction_type,
         "type_of_issuance": type_of_issuance, "current_step": current_step,
-        "evaluator": evaluator, "dtn": dtn,
+        "evaluator": evaluator, "holder_user_id": holder_user_id, "dtn": dtn,
         "dtns": parsed_dtns if parsed_dtns else None,
         "related_dtn": related_dtn,
         "lto_company": lto_company,
@@ -573,6 +575,15 @@ def get_summary(db: Session = Depends(get_db)):
 @router.get("/evaluators")
 def get_evaluator_options(db: Session = Depends(get_db)):
     return {"evaluators": crud.get_gmp_evaluator_options(db)}
+
+
+# ── Who holds open tasks (static — must be before /{record_id}) ──────────────
+@router.get("/step-holders")
+def get_step_holders(
+    step: Optional[str] = Query(None, description="Only people holding an open task at this step"),
+    db: Session = Depends(get_db),
+):
+    return {"holders": crud.get_gmp_step_holders(db, step)}
 
 
 # ── Worksheet in Google Docs (static — must be before /{record_id}) ──────────
