@@ -147,6 +147,7 @@ def export_filtered_records(
     current_step: Optional[str] = Query(None),
     evaluator: Optional[str] = Query(None),
     holder_user_id: Optional[int] = Query(None, description="Only applications whose open task is held by this user id"),
+    recommendation: Optional[str] = Query(None, description="Only applications whose latest recommendation is exactly this"),
     dtn: Optional[int] = Query(None),
     related_dtn: Optional[str] = Query(None),
     lto_company: Optional[str] = Query(None),
@@ -197,7 +198,7 @@ def export_filtered_records(
         "tab": tab, "view": view, "duplicates_only": duplicates_only, "app_status": app_status, "est_category": est_category,
         "pics_nonpics": pics_nonpics, "transaction_type": transaction_type,
         "type_of_issuance": type_of_issuance, "current_step": current_step,
-        "evaluator": evaluator, "holder_user_id": holder_user_id, "dtn": dtn,
+        "evaluator": evaluator, "holder_user_id": holder_user_id, "recommendation": recommendation, "dtn": dtn,
         "dtns": parsed_dtns if parsed_dtns else None,
         "related_dtn": related_dtn,
         "lto_company": lto_company,
@@ -371,6 +372,7 @@ def get_gmp_queue(
     current_step: Optional[str] = Query(None),
     evaluator: Optional[str] = Query(None),
     holder_user_id: Optional[int] = Query(None, description="Only applications whose open task is held by this user id"),
+    recommendation: Optional[str] = Query(None, description="Only applications whose latest recommendation is exactly this"),
     dtn: Optional[int] = Query(None),
     related_dtn: Optional[str] = Query(None),
     lto_company: Optional[str] = Query(None),
@@ -419,7 +421,7 @@ def get_gmp_queue(
         "tab": tab, "view": view, "duplicates_only": duplicates_only, "app_status": app_status, "est_category": est_category,
         "pics_nonpics": pics_nonpics, "transaction_type": transaction_type,
         "type_of_issuance": type_of_issuance, "current_step": current_step,
-        "evaluator": evaluator, "holder_user_id": holder_user_id, "dtn": dtn,
+        "evaluator": evaluator, "holder_user_id": holder_user_id, "recommendation": recommendation, "dtn": dtn,
         "dtns": parsed_dtns if parsed_dtns else None,
         "related_dtn": related_dtn,
         "lto_company": lto_company,
@@ -584,6 +586,16 @@ def get_step_holders(
     db: Session = Depends(get_db),
 ):
     return {"holders": crud.get_gmp_step_holders(db, step)}
+
+
+# ── Recommendation filter options (static — must be before /{record_id}) ─────
+@router.get("/recommendation-options")
+def get_recommendation_options(
+    current_step: Optional[str] = Query(None, description="Only count applications at this step"),
+    holder_user_id: Optional[int] = Query(None, description="Only count applications whose open task is held by this user id"),
+    db: Session = Depends(get_db),
+):
+    return {"options": crud.get_gmp_recommendation_options(db, current_step, holder_user_id)}
 
 
 # ── Worksheet in Google Docs (static — must be before /{record_id}) ──────────

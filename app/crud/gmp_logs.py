@@ -306,20 +306,20 @@ def get_latest_recommendations(db: Session, record_ids) -> Dict[int, Dict[str, O
       - a Decking visit with none -> New Deck / Redeck (which visit it was)
       - anything else with none -> no recommendation (never reach past it to an
         older step's value, which would be out of date)
-    Applications with no logs (not decked yet) are left out."""
-    ids = {i for i in record_ids if i}
-    if not ids:
-        return {}
-    rows = (
-        db.query(
-            GMPApplicationLogs.gmp_record_id, GMPApplicationLogs.del_index,
-            GMPApplicationLogs.application_step, GMPApplicationLogs.del_previous,
-            GMPApplicationLogs.action_type, GMPApplicationLogs.application_status,
-        )
-        .filter(GMPApplicationLogs.gmp_record_id.in_(ids))
-        .order_by(GMPApplicationLogs.gmp_record_id, GMPApplicationLogs.del_index)
-        .all()
+    Applications with no logs (not decked yet) are left out.
+    record_ids=None means every application (used by the Queue's Recommendation
+    filter and its dropdown)."""
+    q = db.query(
+        GMPApplicationLogs.gmp_record_id, GMPApplicationLogs.del_index,
+        GMPApplicationLogs.application_step, GMPApplicationLogs.del_previous,
+        GMPApplicationLogs.action_type, GMPApplicationLogs.application_status,
     )
+    if record_ids is not None:
+        ids = {i for i in record_ids if i}
+        if not ids:
+            return {}
+        q = q.filter(GMPApplicationLogs.gmp_record_id.in_(ids))
+    rows = q.order_by(GMPApplicationLogs.gmp_record_id, GMPApplicationLogs.del_index).all()
     by_record: Dict[int, list] = {}
     for r in rows:
         by_record.setdefault(r[0], []).append(r)

@@ -424,6 +424,21 @@ def _gmp_timeline_level(date_received, timeline, category) -> Optional[str]:
     return "within"
 
 
+def _filter_held_by(db: Session, query, holder_user_id, current_step=None):
+    """The Queue's "Held by" rule: only applications whose OPEN task (IN PROGRESS)
+    is with this user id — and, when a step is given, at that step. Shared by the
+    list and by the Recommendation counts so the two always agree."""
+    if not holder_user_id:
+        return query
+    open_by_holder = db.query(GMPApplicationLogs.gmp_record_id).filter(
+        GMPApplicationLogs.application_status == "IN PROGRESS",
+        GMPApplicationLogs.user_id == holder_user_id,
+    )
+    if current_step:
+        open_by_holder = open_by_holder.filter(GMPApplicationLogs.application_step == current_step)
+    return query.filter(GMPRecord.GMP_ID.in_(open_by_holder))
+
+
 def get_gmp_records(
     db: Session,
     skip: int = 0,
@@ -464,6 +479,7 @@ def get_gmp_records(
     current_step      = filters.get("current_step")
     evaluator         = filters.get("evaluator")
     holder_user_id    = filters.get("holder_user_id")
+    recommendation    = filters.get("recommendation")
     dtn               = filters.get("dtn")
     dtns              = filters.get("dtns")
     related_dtn       = filters.get("related_dtn")
@@ -575,14 +591,16 @@ def get_gmp_records(
     # "Held by": applications whose OPEN task (IN PROGRESS) is with this person
     # (by user id). With a step picked too, it must be that step's task — one
     # person can hold open tasks at several steps.
-    if holder_user_id:
-        open_by_holder = db.query(GMPApplicationLogs.gmp_record_id).filter(
-            GMPApplicationLogs.application_status == "IN PROGRESS",
-            GMPApplicationLogs.user_id == holder_user_id,
-        )
-        if current_step:
-            open_by_holder = open_by_holder.filter(GMPApplicationLogs.application_step == current_step)
-        query = query.filter(GMPRecord.GMP_ID.in_(open_by_holder))
+    query = _filter_held_by(db, query, holder_user_id, current_step)
+    # Latest recommendation (same rule as the Queue's Recommendation column).
+    # It is worked out from the logs, so match it here and filter by record id.
+    if recommendation:
+        from app.crud import gmp_logs as _gmp_logs
+        matched = [
+            rid for rid, v in _gmp_logs.get_latest_recommendations(db, None).items()
+            if v["text"] == recommendation
+        ]
+        query = query.filter(GMPRecord.GMP_ID.in_(matched)) if matched else query.filter(GMPRecord.GMP_ID == -1)
 
     if dtns and len(dtns) > 0:
         query = query.filter(GMPRecord.GMP_DTN.in_(dtns))
@@ -1467,6 +1485,37 @@ def get_gmp_step_holders(db: Session, step: Optional[str] = None) -> list:
         })
     out.sort(key=lambda x: ((x["full_name"] or x["username"] or "").lower(), x["step"] or ""))
     return out
+
+
+# ── Recommendation filter options ─────────────────────────────────────────────
+def get_gmp_recommendation_options(
+    db: Session, current_step: Optional[str] = None, holder_user_id: Optional[int] = None,
+) -> list:
+    """Every recommendation currently showing in the Queue's Recommendation
+    column, with how many applications have it — biggest first. Not-yet-decked
+    applications (no logs) are not counted.
+
+    With a step and/or a person picked, only THEIR applications are counted —
+    the same rule as the list's current_step / holder_user_id filters (so a
+    number here is exactly what applying that choice returns). With neither,
+    every (non-deleted) application is counted."""
+    from app.crud import gmp_logs as _gmp_logs
+    # Always limited to applications that are not deleted — the list never shows
+    # those, so counting them here would make a number bigger than its result.
+    q = db.query(GMPRecord.GMP_ID).filter(
+        or_(GMPRecord.GMP_TRASH.is_(None), GMPRecord.GMP_TRASH != "deleted")
+    )
+    if current_step:
+        q = q.filter(GMPRecord.GMP_CURRENT_STEP == current_step)
+    q = _filter_held_by(db, q, holder_user_id, current_step)
+    ids = [r[0] for r in q.all()]
+    counts: Dict[str, int] = {}
+    for v in _gmp_logs.get_latest_recommendations(db, ids).values():
+        counts[v["text"]] = counts.get(v["text"], 0) + 1
+    return [
+        {"value": k, "count": n}
+        for k, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+    ]
 
 
 # ── Evaluator filter options ──────────────────────────────────────────────────
