@@ -435,3 +435,8 @@ class CompletedSummary(BaseModel):
     by_step: List[UnitSummaryItem] = []
     duplicates: List[DuplicateUserGroup] = []
     daily_counts: List[CompletedDailyCount] = []
+
+
+class ReleasedFilterOptions(BaseModel):
+    app_types: List[str] = []
+    entry_types: List[str] = []

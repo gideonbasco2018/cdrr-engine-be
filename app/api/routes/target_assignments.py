@@ -31,6 +31,7 @@ from app.schemas.target_assignment import (
     ReleasedTaskListResponse,
     CompletedTaskListResponse,
     CompletedSummary,
+    ReleasedFilterOptions,
 )
 
 router = APIRouter(
@@ -816,3 +817,15 @@ def get_completed_summary(
         entry_type=entry_type,
         credit=credit,
     )
+
+
+@router.get(
+    "/lead-assignments/all-teams/released-filter-options",
+    response_model=ReleasedFilterOptions,
+)
+def get_released_filter_options(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    _require_monitoring_access(current_user)
+    return crud_target_assignment.get_released_filter_options(db)

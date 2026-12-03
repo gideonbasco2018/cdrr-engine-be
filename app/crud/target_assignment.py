@@ -3030,3 +3030,18 @@ def get_completed_summary(
         "duplicates": duplicates,
         "daily_counts": [{"day": d, "count": c} for d, c in sorted(by_day.items())],
     }
+
+
+def get_released_filter_options(db: Session) -> dict:
+    def distinct_values(column):
+        rows = db.query(column).distinct().all()
+        return [str(value or "").strip() for (value,) in rows]
+
+    app_types = {v for v in distinct_values(MainDB.DB_APP_TYPE) if v}
+    # Blank entry type is shown as ORIGINAL
+    entry_types = {v or "ORIGINAL" for v in distinct_values(MainDB.DB_ENTRY_TYPE)}
+
+    return {
+        "app_types": sorted(app_types),
+        "entry_types": sorted(entry_types),
+    }

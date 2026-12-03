@@ -68,6 +68,7 @@ def _row_to_detail(row: ApplicationLogs) -> ApplicationLogDetail:
         dtn=str(main.DB_DTN) if main and main.DB_DTN is not None else None,
         lto_company=main.DB_EST_LTO_COMP if main else None,
         lto_address=main.DB_EST_LTO_ADD if main else None,
+        lto_email=main.DB_EST_EADD if main else None,
         brand_name=main.DB_PROD_BR_NAME if main else None,
         generic_name=main.DB_PROD_GEN_NAME if main else None,
         secpa=main.DB_SECPA if main else None,

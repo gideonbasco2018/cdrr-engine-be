@@ -10,6 +10,7 @@ class ApplicationLogDetail(BaseModel):
     dtn: Optional[str] = Field(None)
     lto_company: Optional[str] = Field(None, description="LTO Company Name")
     lto_address: Optional[str] = Field(None)
+    lto_email: Optional[str] = Field(None)
     brand_name: Optional[str] = Field(None)
     generic_name: Optional[str] = Field(None)
     secpa: Optional[str] = Field(None)
