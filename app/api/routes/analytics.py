@@ -718,6 +718,26 @@ def get_hiring_impact_route(
     return {"data": data}
 
 
+@router.get("/backlog-projection")
+def get_backlog_projection_route(
+    date_from: str = Query(..., description="First month, YYYY-MM"),
+    date_to: str = Query(..., description="Last month, YYYY-MM"),
+    exclude_entry_types: str = Query(
+        None, description="Pipe-separated entry types; __NONE__ = blank"
+    ),
+    db: Session = Depends(get_db),
+):
+    try:
+        return crud_hiring_impact.get_backlog_projection_basis(
+            db,
+            date_from=date_from,
+            date_to=date_to,
+            exclude_entry_types=exclude_entry_types,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.get("/frp-tat-trend", response_model=AnalyticsFRPTATResponse)
 def get_frp_tat_trend(
     year: str = Query("All"),
