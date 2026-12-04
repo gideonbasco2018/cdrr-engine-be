@@ -2,11 +2,17 @@
 
 import re
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.models.main_db import MainDB
-from app.crud.analytics import _valid_date_cond, _is_completed, _is_in_progress
+from app.crud.analytics import (
+    _entry_key_expr,
+    _entry_keys,
+    _is_completed,
+    _is_in_progress,
+    _valid_date_cond,
+)
 
 _YM = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 MAX_MONTHS = 120
@@ -29,7 +35,18 @@ def _month_range(date_from: str, date_to: str) -> list:
     return months
 
 
-def get_hiring_impact_series(db: Session, date_from: str, date_to: str) -> list:
+def _entry_conds(exclude_entry_types: str = None) -> list:
+    """Filter that drops the excluded entry types ('A|B'). Empty = no filter."""
+    excluded = _entry_keys(exclude_entry_types)
+    return [_entry_key_expr().notin_(excluded)] if excluded else []
+
+
+def get_hiring_impact_series(
+    db: Session,
+    date_from: str,
+    date_to: str,
+    exclude_entry_types: str = None,
+) -> list:
     """
     Per month: received, released and backlog (in progress at month end).
 
@@ -40,12 +57,16 @@ def get_hiring_impact_series(db: Session, date_from: str, date_to: str) -> list:
                that time, i.e. currently IN PROGRESS, or COMPLETED with a
                release month after the month being measured.
 
+    exclude_entry_types: optional "A|B" list of entry type keys to leave out.
+
     Limit: the status column only holds the CURRENT status, so the backlog
     history is reconstructed from dates, not from real snapshots.
     """
     months = _month_range(date_from, date_to)
     if not months:
         return []
+
+    extra = _entry_conds(exclude_entry_types)
 
     rec = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
     rel = func.str_to_date(func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d")
@@ -56,19 +77,19 @@ def get_hiring_impact_series(db: Session, date_from: str, date_to: str) -> list:
 
     received_rows = (
         db.query(rec_ym.label("ym"), func.count(MainDB.DB_ID).label("n"))
-        .filter(rec_valid)
+        .filter(rec_valid, *extra)
         .group_by("ym")
         .all()
     )
     released_rows = (
         db.query(rel_ym.label("ym"), func.count(MainDB.DB_ID).label("n"))
-        .filter(rel_valid, _is_completed())
+        .filter(rel_valid, _is_completed(), *extra)
         .group_by("ym")
         .all()
     )
     open_rows = (
         db.query(rec_ym.label("ym"), func.count(MainDB.DB_ID).label("n"))
-        .filter(rec_valid, _is_in_progress())
+        .filter(rec_valid, _is_in_progress(), *extra)
         .group_by("ym")
         .all()
     )
@@ -78,7 +99,7 @@ def get_hiring_impact_series(db: Session, date_from: str, date_to: str) -> list:
             rel_ym.label("lm"),
             func.count(MainDB.DB_ID).label("n"),
         )
-        .filter(rec_valid, rel_valid, _is_completed())
+        .filter(rec_valid, rel_valid, _is_completed(), *extra)
         .group_by("rm", "lm")
         .all()
     )
@@ -104,3 +125,39 @@ def get_hiring_impact_series(db: Session, date_from: str, date_to: str) -> list:
             }
         )
     return series
+
+
+def get_backlog_projection_basis(
+    db: Session,
+    date_from: str,
+    date_to: str,
+    exclude_entry_types: str = None,
+) -> dict:
+    """
+    Everything the Backlog Projection page needs, using one entry type filter.
+
+    in_progress : current In Progress count (same rule as the Analytics card)
+    entry_types : every entry type with its current In Progress count. It is
+                  not filtered, so excluded types can be checked again.
+    """
+    key = _entry_key_expr()
+    rows = (
+        db.query(
+            key.label("k"),
+            func.sum(case((_is_in_progress(), 1), else_=0)).label("n"),
+        )
+        .group_by("k")
+        .all()
+    )
+    entry_types = sorted(
+        [{"key": r.k, "in_progress": int(r.n or 0)} for r in rows],
+        key=lambda x: (-x["in_progress"], str(x["key"])),
+    )
+    excluded = set(_entry_keys(exclude_entry_types))
+    return {
+        "data": get_hiring_impact_series(db, date_from, date_to, exclude_entry_types),
+        "in_progress": sum(
+            t["in_progress"] for t in entry_types if t["key"] not in excluded
+        ),
+        "entry_types": entry_types,
+    }
