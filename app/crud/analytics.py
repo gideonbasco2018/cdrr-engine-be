@@ -1672,7 +1672,7 @@ def get_analytics_in_progress_as_of(
 
 
 def _quality_exprs():
-    """(rec_ok, rel_ok, doc_ok, expects, expects_doc, complete, ref_year)."""
+    """(rec_ok, rel_ok, doc_ok, expects, expects_doc, complete, ref_year, timeline_ok)."""
     rec_date = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
     rel_date = func.str_to_date(func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d")
 
@@ -1689,17 +1689,44 @@ def _quality_exprs():
     # Type of Doc Released is expected when COMPLETED, or when a release date exists
     expects_doc = or_(expects, rel_ok)
 
-    complete = and_(rec_ok, or_(~expects, rel_ok), or_(~expects_doc, doc_ok))
+    # Citizen Charter timeline is expected on every record (blank / N/A = missing)
+    tl = func.upper(func.trim(func.coalesce(MainDB.DB_TIMELINE_CITIZEN_CHARTER, "")))
+    timeline_ok = and_(tl != "", tl != "N/A")
+
+    complete = and_(
+        rec_ok,
+        or_(~expects, rel_ok),
+        or_(~expects_doc, doc_ok),
+        timeline_ok,
+    )
     ref_year = case(
         (rec_ok, func.year(rec_date)),
         (rel_ok, func.year(rel_date)),
         else_=None,
     )
-    return rec_ok, rel_ok, doc_ok, expects, expects_doc, complete, ref_year
+    return (
+        rec_ok,
+        rel_ok,
+        doc_ok,
+        expects,
+        expects_doc,
+        complete,
+        ref_year,
+        timeline_ok,
+    )
 
 
 def get_analytics_data_quality(db: Session) -> list:
-    rec_ok, rel_ok, doc_ok, expects, expects_doc, complete, ref_year = _quality_exprs()
+    (
+        rec_ok,
+        rel_ok,
+        doc_ok,
+        expects,
+        expects_doc,
+        complete,
+        ref_year,
+        timeline_ok,
+    ) = _quality_exprs()
 
     rows = (
         db.query(
@@ -1710,6 +1737,7 @@ def get_analytics_data_quality(db: Session) -> list:
             func.sum(case((and_(expects, rel_ok), 1), else_=0)).label("n_rel"),
             func.sum(case((expects_doc, 1), else_=0)).label("n_expdoc"),
             func.sum(case((and_(expects_doc, doc_ok), 1), else_=0)).label("n_doc"),
+            func.sum(case((timeline_ok, 1), else_=0)).label("n_tl"),
             func.sum(case((complete, 1), else_=0)).label("n_done"),
         )
         .group_by("yr")
@@ -1724,6 +1752,7 @@ def get_analytics_data_quality(db: Session) -> list:
         n_rel = int(r.n_rel or 0)
         n_expdoc = int(r.n_expdoc or 0)
         n_doc = int(r.n_doc or 0)
+        n_tl = int(r.n_tl or 0)
         n_done = int(r.n_done or 0)
         out.append(
             {
@@ -1737,6 +1766,8 @@ def get_analytics_data_quality(db: Session) -> list:
                 "doc_expected": n_expdoc,
                 "doc_filled": n_doc,
                 "missing_doc": n_expdoc - n_doc,
+                "timeline_filled": n_tl,
+                "missing_timeline": total - n_tl,
                 "complete": n_done,
                 "incomplete": total - n_done,
                 "completeness": round(n_done / total * 100, 1) if total else 0.0,
@@ -1773,7 +1804,16 @@ def get_analytics_quality_records(
     issue: "incomplete" | "missing_received" | "missing_released"
            | "missing_doc" | "complete"
     """
-    rec_ok, rel_ok, doc_ok, expects, expects_doc, complete, ref_year = _quality_exprs()
+    (
+        rec_ok,
+        rel_ok,
+        doc_ok,
+        expects,
+        expects_doc,
+        complete,
+        ref_year,
+        timeline_ok,
+    ) = _quality_exprs()
 
     if year == "all":
         scope = []
@@ -1788,6 +1828,8 @@ def get_analytics_quality_records(
         scope += [expects, ~rel_ok]
     elif issue == "missing_doc":
         scope += [expects_doc, ~doc_ok]
+    elif issue == "missing_timeline":
+        scope.append(~timeline_ok)
     elif issue == "complete":
         scope.append(complete)
     else:  # "incomplete"
@@ -1828,6 +1870,7 @@ def get_analytics_quality_records(
             case((rec_ok, 1), else_=0).label("rec_ok"),
             case((and_(expects, ~rel_ok), 1), else_=0).label("rel_missing"),
             case((and_(expects_doc, ~doc_ok), 1), else_=0).label("doc_missing"),
+            case((~timeline_ok, 1), else_=0).label("timeline_missing"),
         ).filter(*scope)
     )
     total = rows_q.count()
@@ -1892,6 +1935,8 @@ def get_analytics_quality_records(
             out.append("Missing Date Released")
         if r.doc_missing:
             out.append("Missing Type of Doc Released")
+        if r.timeline_missing:
+            out.append("Missing Timeline")
         return out
 
     return {

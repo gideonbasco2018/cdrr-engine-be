@@ -406,6 +406,8 @@ class CompletedTaskOut(BaseModel):
     prod_class_prescrip: Optional[str] = None
     processing_type: Optional[str] = None
     date_received_center: Optional[str] = None
+    app_status: Optional[str] = None  # "COMPLETED" or "IN PROGRESS"
+    current_step: Optional[str] = None  # only set while in progress
 
 
 class CompletedTaskListResponse(BaseModel):

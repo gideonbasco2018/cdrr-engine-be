@@ -387,7 +387,7 @@ def get_data_quality_records(
     year: str = Query("all", description="all | nodate | 2024 ..."),
     issue: str = Query(
         "incomplete",
-        description="incomplete|missing_received|missing_released|complete",
+        description="incomplete|missing_received|missing_released|missing_doc|missing_timeline|complete",
     ),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
