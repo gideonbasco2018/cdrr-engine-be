@@ -2910,6 +2910,52 @@ def _completed_dedup_rows(
     return out
 
 
+def _application_state_map(db: Session, main_db_ids: List[int]) -> dict:
+    """{main_db_id: (app_status, current_step)} for the whole application,
+    regardless of who owns the log shown in the table."""
+    state: dict = {}
+    for chunk in _chunks(main_db_ids):
+        db_status = {
+            main_id: (app_status or "").strip().upper()
+            for main_id, app_status in db.query(MainDB.DB_ID, MainDB.DB_APP_STATUS)
+            .filter(MainDB.DB_ID.in_(chunk))
+            .all()
+        }
+        completed_ids = {i for i, s in db_status.items() if s == "COMPLETED"}
+
+        logs = (
+            db.query(
+                ApplicationLogs.main_db_id,
+                ApplicationLogs.application_step,
+                ApplicationLogs.application_status,
+            )
+            .filter(ApplicationLogs.main_db_id.in_(chunk))
+            .order_by(ApplicationLogs.created_at.asc(), ApplicationLogs.id.asc())
+            .all()
+        )
+
+        latest_step: dict = {}
+        open_step: dict = {}
+        for main_id, step, log_status in logs:
+            step_name = (step or "").strip()
+            status_name = (log_status or "").strip().upper()
+            latest_step[main_id] = step_name
+            if status_name not in _TERMINAL_STATUSES:
+                open_step[main_id] = step_name
+            if step_name.upper() in _RELEASE_STEPS and status_name in _DONE_STATUSES:
+                completed_ids.add(main_id)
+
+        for main_id in chunk:
+            if db_status.get(main_id) == "CANCELLED":
+                state[main_id] = ("CANCELLED", None)
+            elif main_id in completed_ids:
+                state[main_id] = ("COMPLETED", None)
+            else:
+                step_name = open_step.get(main_id) or latest_step.get(main_id)
+                state[main_id] = ("IN PROGRESS", step_name or None)
+    return state
+
+
 def get_completed_tasks_paginated(
     db: Session,
     skip: int = 0,
@@ -2948,8 +2994,10 @@ def get_completed_tasks_paginated(
     if uids:
         for u in db.query(User).filter(User.id.in_(uids)).all():
             names[u.id] = f"{u.first_name} {u.surname}".strip()
+    states = _application_state_map(db, list({r["main_db_id"] for r in page_rows}))
     for r in page_rows:
         r["user_name"] = names.get(r["user_id"], "Unknown")
+        r["app_status"], r["current_step"] = states.get(r["main_db_id"], (None, None))
 
     return page_rows, total
 
