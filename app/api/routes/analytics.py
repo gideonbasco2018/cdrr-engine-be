@@ -28,6 +28,7 @@ from app.crud import evaluator_monitoring as crud_evaluator_monitoring
 from app.crud import generic_monitoring as crud_generic_monitoring
 from app.crud import drug_monitoring as crud_drug_monitoring
 from app.crud import hiring_impact as crud_hiring_impact
+from app.crud import current_users as crud_current_users
 
 router = APIRouter(
     prefix="/api/analytics",
@@ -1092,3 +1093,13 @@ def get_evaluator_monitoring_month_summary_route(
     return crud_evaluator_monitoring.get_month_summary(
         db, user_id=user_id, year=year, month=month, role=role, sources=sources
     )
+
+
+@router.get("/current-users")
+def get_current_users_route(
+    db_ids: List[int] = Query(..., description="MainDB ids (max 500)"),
+    db: Session = Depends(get_db),
+):
+    if len(db_ids) > 500:
+        raise HTTPException(status_code=400, detail="Too many ids (max 500)")
+    return {"data": crud_current_users.get_current_users(db, db_ids)}
