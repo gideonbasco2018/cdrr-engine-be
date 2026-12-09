@@ -42,7 +42,7 @@
 # Applications with no usable start or finish are skipped, with the reason.
 from types import SimpleNamespace
 
-from sqlalchemy import and_, case, func, null, or_
+from sqlalchemy import and_, case, func, literal, null, or_
 from sqlalchemy.orm import Session, aliased
 
 from app.models.main_db import MainDB
@@ -50,6 +50,7 @@ from app.models.application_logs import ApplicationLogs
 from app.models.gmp_record import GMPRecord, GMPApplicationLogs
 from app.models.user import User
 from app.crud.fastest_processing import _workdays
+from app.crud.analytics import _doc_key_expr, _entry_key_expr
 from app.crud.company_monitoring import (
     MONTH_ABBR,
     _dates,
@@ -90,6 +91,9 @@ R_NO_END_LOG = "No finish date (not in the application log)"
 R_BEFORE = "Finished before it started"
 
 NO_DOC_TYPE = "No document type"
+
+# the label of the lists when no person is chosen (Analytics tab card)
+OFFICE_LABEL = "All applications"
 
 
 def _rt(v):
@@ -396,10 +400,108 @@ def _t(v):
     return (v or "").strip() or None
 
 
+def _office_parts(S) -> SimpleNamespace:
+    """No person: every application of the source (the Received and Released
+    card of the Analytics tab). TAT = working days from Date Received to Date
+    Released."""
+    rec, rel = S.dates()
+    rec_ok, rel_ok = S.rec_ok(rec), S.rel_ok(rel)
+    start = case((rec_ok, rec), else_=None)
+    end = case((rel_ok, rel), else_=None)
+    return SimpleNamespace(
+        S=S,
+        owner=None,
+        deck_sub=None,
+        start=start,
+        end=end,
+        start_src=case((rec_ok, "received"), else_=None),
+        end_src=case((rel_ok, "released"), else_=None),
+        fallback=literal(0),
+        days=_tat_days(start, end),
+        tat_ok=and_(start.isnot(None), end.isnot(None), end >= start),
+    )
+
+
+def _doc_keys(doc_types) -> list:
+    """'CPR|LOD' or ['CPR', 'LOD'] -> ['CPR', 'LOD'] (keys of _doc_key_expr)."""
+    if isinstance(doc_types, str):
+        doc_types = doc_types.split("|")
+    return [k.strip() for k in (doc_types or []) if k and k.strip()]
+
+
+def _office_source(S, doc_types=None, entry_types=None):
+    """The source as the Analytics tab counts it (no person):
+    - CPR released = status COMPLETED with a valid Date Released (the rule of
+      the trend chart), not just any valid Date Released
+    - optional: only some Types of Doc Released (keys as in the Year-by-Year
+      table, '__NONE__' = no document type)
+    - optional: only some Entry Types (upper-cased keys as in the rest of the
+      Analytics tab, '__NONE__' = no entry type)."""
+    if S.key != "cpr":
+        return S
+    rel_ok = S.rel_ok
+    completed = func.upper(func.trim(MainDB.DB_APP_STATUS)) == "COMPLETED"
+    extra = []
+    keys = _doc_keys(doc_types)
+    if keys:
+        extra.append(_doc_key_expr().in_(keys))
+    entry_keys = _doc_keys(entry_types)  # same "A|B" split
+    if entry_keys:
+        extra.append(_entry_key_expr().in_(entry_keys))
+    return SimpleNamespace(
+        **{
+            **vars(S),
+            "rel_ok": lambda d: and_(rel_ok(d), completed),
+            "base_filter": [*S.base_filter, *extra],
+        }
+    )
+
+
+def _units_for(user_id, sources, roles, doc_types=None, entry_types=None) -> list:
+    """The (source, role) pairs to read. With no person there are no roles:
+    one pass per source (the role is not used), counted as on the Analytics
+    tab (see _office_source)."""
+    if user_id is None:
+        return [
+            (_office_source(S, doc_types, entry_types), "evaluator")
+            for S in _source_list(sources)
+        ]
+    return _units(sources, roles)
+
+
+def get_office_doc_types(db: Session) -> list:
+    """Every Type of Doc Released of CPR (as keys of the Year-by-Year table)
+    with its number of applications, most first. '__NONE__' = blank."""
+    k = _doc_key_expr()
+    rows = (
+        db.query(k.label("k"), func.count(MainDB.DB_ID).label("n"))
+        .group_by("k")
+        .order_by(func.count(MainDB.DB_ID).desc())
+        .all()
+    )
+    return [{"key": r.k, "count": int(r.n)} for r in rows]
+
+
+def get_office_entry_types(db: Session) -> list:
+    """Every Entry Type of CPR (upper-cased keys, as on the rest of the
+    Analytics tab) with its number of applications, most first.
+    '__NONE__' = blank."""
+    k = _entry_key_expr()
+    rows = (
+        db.query(k.label("k"), func.count(MainDB.DB_ID).label("n"))
+        .group_by("k")
+        .order_by(func.count(MainDB.DB_ID).desc())
+        .all()
+    )
+    return [{"key": r.k, "count": int(r.n)} for r in rows]
+
+
 def _parts(db: Session, S, role: str, user_id: int) -> SimpleNamespace:
     """Sub-queries and expressions that read one role's steps from the log.
     Only the applications this person ever had a step on are read, which keeps
-    the queries fast."""
+    the queries fast. user_id None = every application (see _office_parts)."""
+    if user_id is None:
+        return _office_parts(S)
     L = S.LOG
     fk = S.LOG_FK
     pattern = S.steps[role]
@@ -514,8 +616,11 @@ def _source_cond(pa: SimpleNamespace, source):
 
 
 def _handled(db: Session, pa: SimpleNamespace, user_id: int, *cols):
-    """All applications handled by this person, open or closed."""
+    """All applications handled by this person, open or closed (every
+    application of the source when there is no person)."""
     S = pa.S
+    if pa.owner is None:
+        return db.query(*cols).select_from(S.MODEL).filter(*S.base_filter)
     q = (
         db.query(*cols)
         .select_from(S.MODEL)
@@ -688,7 +793,7 @@ def get_evaluator_years(
 
 
 # ── 2. Monitoring for one person ─────────────────────────────
-def _monitoring_one(db, S, user_id, role, year, month, source, split):
+def _monitoring_one(db, S, user_id, role, year, month, source, split, periods_only=False):
     """Everything of the monitoring for ONE source, in a form that can be
     merged with the other source (counts and sums, not averages)."""
     pa = _parts(db, S, role, user_id)
@@ -829,6 +934,8 @@ def _monitoring_one(db, S, user_id, role, year, month, source, split):
             }
             for m in range(1, 13)
         ]
+    if periods_only:  # the Received and Released card only
+        return {"key": S.key, "role": role, "by_year": by_year, "periods": periods}
 
     # ── Companies and drugs: one group per name key ──
     # Spellings of the same name are merged here; the most common spelling is
@@ -1007,6 +1114,46 @@ def _merge_periods(parts, by_year):
         )
     out.sort(key=lambda p: p["key"])  # oldest year first, newest last
     return out
+
+
+def get_office_periods(
+    db: Session,
+    year: str = "All",
+    split: str = "year",
+    sources="cpr",
+    doc_types=None,
+    entry_types=None,
+):
+    """The Received and Released card for every application (no person): one
+    row per year, or per month of `year`. Same shape as the `periods` of
+    get_evaluator_monitoring, so the page can use the same table.
+    doc_types / entry_types = only these Types of Doc Released / Entry Types
+    (see _office_source)."""
+    units = _units_for(None, sources, [], doc_types, entry_types)
+    parts = [
+        _monitoring_one(db, S, None, r, year, "All", None, split, periods_only=True)
+        for S, r in units
+    ]
+    by_year = parts[0]["by_year"]
+    periods = (
+        parts[0]["periods"] if len(parts) == 1 else _merge_periods(parts, by_year)
+    )
+    return {
+        "role": "",
+        "roles": [],
+        "role_label": OFFICE_LABEL,
+        "sources": [S.key for S, _ in units],
+        "evaluator": None,
+        "filters": {
+            "year": year,
+            "month": "All",
+            "source": None,
+            "doc_types": _doc_keys(doc_types),
+            "entry_types": _doc_keys(entry_types),
+        },
+        "period_mode": "year" if by_year else "month",
+        "periods": periods,
+    }
 
 
 def get_evaluator_monitoring(
@@ -1346,12 +1493,14 @@ def get_month_summary(
     role="evaluator",
     top: int = 5,
     sources="cpr",
+    doc_types=None,  # no person only: the card's document type filter
+    entry_types=None,  # no person only: the card's entry type filter
 ):
     """One month of one person: received / released / still open, the TAT of
     what was released that month, and the top companies and drugs of what was
     received and of what was released in the month."""
-    roles = _role_list(role)
-    units = _units(sources, roles)
+    roles = _role_list(role) if user_id is not None else []
+    units = _units_for(user_id, sources, roles, doc_types, entry_types)
     per = [_month_one(db, S, user_id, year, month, r) for S, r in units]
 
     def tops(side):
@@ -1371,7 +1520,7 @@ def get_month_summary(
     return {
         "role": ",".join(roles),
         "roles": roles,
-        "role_label": _role_label(roles),
+        "role_label": _role_label(roles) if roles else OFFICE_LABEL,
         "sources": list(dict.fromkeys(S.key for S, _ in units)),
         "year": year,
         "month": month,
@@ -1406,6 +1555,8 @@ def _period_one(
     by_year = year in (None, "", "All")
 
     def in_bucket(d):
+        if bucket is None:  # the Total row: every year (or the whole year)
+            return [] if by_year else [func.year(d) == int(year)]
         if by_year:
             return [func.year(d) == bucket]
         return [func.year(d) == int(year), func.month(d) == bucket]
@@ -1511,6 +1662,8 @@ def get_period_records(
     drug_key: str = None,
     doc_type: str = None,
     sources="cpr",
+    doc_types=None,  # no person only: the card's document type filter
+    entry_types=None,  # no person only: the card's entry type filter
 ):
     """The applications counted in one Received or Released number of the
     Received / Released card (the whole number, or one part of its split).
@@ -1522,11 +1675,12 @@ def get_period_records(
                      in that year, rest = no received date.
     side="either":   received OR released in the period (a whole month row).
     other_month narrows other_year to one month of the other side.
-    bucket is the year, or the month when a year is selected.
+    bucket is the year, or the month when a year is selected; None = the
+    Total row (every year, or every month of the selected year).
     """
-    roles = _role_list(role)
+    roles = _role_list(role) if user_id is not None else []
     side = side if side in ("released", "either") else "received"
-    units = _units(sources, roles)
+    units = _units_for(user_id, sources, roles, doc_types, entry_types)
     by_year = year in (None, "", "All")
     results = [
         _period_one(
@@ -1544,7 +1698,10 @@ def get_period_records(
     for row in m["rows"]:
         row.pop("_sort", None)
 
-    label = str(bucket) if by_year else f"{MONTH_ABBR[bucket]} {year}"
+    if bucket is None:  # the Total row
+        label = "all years" if by_year else str(year)
+    else:
+        label = str(bucket) if by_year else f"{MONTH_ABBR[bucket]} {year}"
     other_label = (
         f"{MONTH_ABBR[other_month]} {other_year}"
         if other_month is not None
@@ -1568,7 +1725,7 @@ def get_period_records(
     return {
         "role": ",".join(roles),
         "roles": roles,
-        "role_label": _role_label(roles),
+        "role_label": _role_label(roles) if roles else OFFICE_LABEL,
         "sources": list(dict.fromkeys(S.key for S, _ in units)),
         "kind": "period",
         "side": side,

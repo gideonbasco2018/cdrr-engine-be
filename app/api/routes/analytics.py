@@ -973,7 +973,9 @@ def get_evaluator_monitoring_period_records_route(
     user_id: int = Query(..., description="Evaluator's user id"),
     side: str = Query(..., description="received|released|either"),
     bucket: int = Query(
-        ..., description="the year, or the month when a year is chosen"
+        None,
+        description="the year, or the month when a year is chosen; "
+        "empty = the Total row (all of them)",
     ),
     year: str = Query("All"),
     month: str = Query("All"),
@@ -1008,6 +1010,108 @@ def get_evaluator_monitoring_period_records_route(
         page_size=page_size,
         role=role,
         sources=sources,
+    )
+
+
+# ── Received and Released card of the Analytics tab ──────────
+# The same numbers as the User Insights card, for every application (no
+# person), so open to everyone who can see Analytics, like the other routes.
+DOC_TYPES_HELP = "only these Types of Doc Released, e.g. CPR|LOD (__NONE__ = blank)"
+ENTRY_TYPES_HELP = "only these Entry Types, e.g. INITIAL|RENEWAL (__NONE__ = blank)"
+
+
+@router.get("/received-released")
+def get_received_released_route(
+    year: str = Query("All", description="All = by year; a year = by month"),
+    split: str = Query(
+        "year", description="year|month: how the Received/Released splits are cut"
+    ),
+    sources: str = Query("cpr", description="cpr, fgmp or cpr,fgmp"),
+    doc_types: str = Query(None, description=DOC_TYPES_HELP),
+    entry_types: str = Query(None, description=ENTRY_TYPES_HELP),
+    db: Session = Depends(get_db),
+):
+    return crud_evaluator_monitoring.get_office_periods(
+        db,
+        year=year,
+        split=split,
+        sources=sources,
+        doc_types=doc_types,
+        entry_types=entry_types,
+    )
+
+
+@router.get("/received-released/doc-types")
+def get_received_released_doc_types_route(db: Session = Depends(get_db)):
+    return {"data": crud_evaluator_monitoring.get_office_doc_types(db)}
+
+
+@router.get("/received-released/entry-types")
+def get_received_released_entry_types_route(db: Session = Depends(get_db)):
+    return {"data": crud_evaluator_monitoring.get_office_entry_types(db)}
+
+
+@router.get("/received-released/period-records")
+def get_received_released_records_route(
+    side: str = Query(..., description="received|released|either"),
+    bucket: int = Query(
+        None,
+        description="the year, or the month when a year is chosen; "
+        "empty = the Total row (all of them)",
+    ),
+    year: str = Query("All"),
+    month: str = Query("All"),
+    other_year: int = Query(None, description="released in / received in this year"),
+    other_month: int = Query(None, description="...and in this month (1-12)"),
+    company_key: str = Query(None, description="only this company (its key)"),
+    drug_key: str = Query(None, description="only this drug (its key)"),
+    doc_type: str = Query(None, description="only this document type"),
+    rest: bool = Query(False, description="not released yet / no received date"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=2000),
+    sources: str = Query("cpr", description="cpr, fgmp or cpr,fgmp"),
+    doc_types: str = Query(None, description=DOC_TYPES_HELP),
+    entry_types: str = Query(None, description=ENTRY_TYPES_HELP),
+    db: Session = Depends(get_db),
+):
+    return crud_evaluator_monitoring.get_period_records(
+        db,
+        user_id=None,
+        doc_types=doc_types,
+        entry_types=entry_types,
+        side=side,
+        bucket=bucket,
+        year=year,
+        month=month,
+        other_year=other_year,
+        other_month=other_month,
+        company_key=company_key,
+        drug_key=drug_key,
+        doc_type=doc_type,
+        rest=rest,
+        page=page,
+        page_size=page_size,
+        sources=sources,
+    )
+
+
+@router.get("/received-released/month-summary")
+def get_received_released_month_summary_route(
+    year: int = Query(..., ge=2000, le=2100),
+    month: int = Query(..., ge=1, le=12),
+    sources: str = Query("cpr", description="cpr, fgmp or cpr,fgmp"),
+    doc_types: str = Query(None, description=DOC_TYPES_HELP),
+    entry_types: str = Query(None, description=ENTRY_TYPES_HELP),
+    db: Session = Depends(get_db),
+):
+    return crud_evaluator_monitoring.get_month_summary(
+        db,
+        user_id=None,
+        year=year,
+        month=month,
+        sources=sources,
+        doc_types=doc_types,
+        entry_types=entry_types,
     )
 
 
