@@ -829,3 +829,82 @@ def get_released_filter_options(
 ):
     _require_monitoring_access(current_user)
     return crud_target_assignment.get_released_filter_options(db)
+
+
+@router.get("/lead-assignments/all-teams/lrd-accomplishment")
+def get_lrd_accomplishment(
+    date_from: str = "2026-01-01",
+    date_to: str = "2026-11-30",
+    p1_from: str = "2026-07-08",
+    p1_to: str = "2026-11-08",
+    p2_from: str = "2026-11-09",
+    p2_to: str = "2026-11-30",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Per-team LRD accomplishment (evaluator output) vs received."""
+    _require_monitoring_access(current_user)
+    return crud_target_assignment.get_lrd_accomplishment_report(
+        db,
+        date_from=date_from,
+        date_to=date_to,
+        p1_from=p1_from,
+        p1_to=p1_to,
+        p2_from=p2_from,
+        p2_to=p2_to,
+    )
+
+
+@router.get("/lead-assignments/all-teams/lrd-accomplishment-tasks")
+def get_lrd_accomplishment_task_list(
+    metric: str = "accomplished",
+    unit_id: int | None = None,
+    bucket: str | None = None,
+    app_type: str | None = None,
+    month: str | None = None,
+    period: str | None = None,
+    dtn: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    date_from: str = "2026-01-01",
+    date_to: str = "2026-11-30",
+    p1_from: str = "2026-07-08",
+    p1_to: str = "2026-11-08",
+    p2_from: str = "2026-11-09",
+    p2_to: str = "2026-11-30",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Tasks behind a clicked number of the LRD accomplishment report."""
+    _require_monitoring_access(current_user)
+    if metric not in ("received", "accomplished"):
+        raise HTTPException(
+            status_code=400, detail="metric must be 'received' or 'accomplished'."
+        )
+    skip = (page - 1) * page_size
+    data, total = crud_target_assignment.get_lrd_accomplishment_tasks(
+        db,
+        metric=metric,
+        skip=skip,
+        limit=page_size,
+        date_from=date_from,
+        date_to=date_to,
+        p1_from=p1_from,
+        p1_to=p1_to,
+        p2_from=p2_from,
+        p2_to=p2_to,
+        unit_id=unit_id,
+        bucket=bucket,
+        app_type=app_type,
+        month=month,
+        period=period,
+        dtn=dtn,
+    )
+    total_pages = math.ceil(total / page_size) if total else 0
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "data": data,
+    }

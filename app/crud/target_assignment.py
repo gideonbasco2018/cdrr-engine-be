@@ -3093,3 +3093,539 @@ def get_released_filter_options(db: Session) -> dict:
         "app_types": sorted(app_types),
         "entry_types": sorted(entry_types),
     }
+
+
+# ── LRD accomplishment report (Team Overview → "LRD Accomplishment") ──
+import re as _re
+from collections import Counter as _Counter
+
+# Steps that count as "evaluator work"
+_EVALUATOR_STEPS = {"QUALITY EVALUATION", "S&E"}
+
+ACCOMPLISHMENT_TYPES = ["CDR", "Variation", "Cert - COPP", "GLE", "Others"]
+
+# Ordered rules: the FIRST bucket that matches wins, so Variation is
+# checked before CDR (e.g. "Monitored Release Variation" -> Variation).
+# Keywords are written in NORMALIZED form: upper case, every
+# non-alphanumeric character replaced by a single space.
+#   "Monitored-Release" / "Monitored Release (MR)" -> "MONITORED RELEASE ..."
+#   "MR-INT"                                       -> "MR INT"
+#   "(Re-application)"                             -> "RE APPLICATION"
+# ⚠️ Anything that matches nothing lands in "Others"; the modal's
+# "App type mapping" table shows exactly where each app type went.
+_ACCOMPLISHMENT_TYPE_RULES = [
+    (
+        "Cert - COPP",
+        ("COPP", "CPP", "CERTIFICATE OF PHARMACEUTICAL"),
+    ),
+    (
+        "GLE",
+        ("GLE", "LABELING EXEMPTION", "LABELLING EXEMPTION"),
+    ),
+    ("Variation", ("VARIATION",)),
+    (
+        "CDR",
+        (
+            "CDR",
+            "INITIAL",
+            "RENEWAL",
+            "MONITORED RELEASE",
+            "MR INT",
+            "REAPPLICATION",
+            "RE APPLICATION",
+        ),
+    ),
+]
+
+
+def _normalize_app_type(app_type: str | None) -> str:
+    return " ".join(_re.sub(r"[^A-Z0-9]+", " ", (app_type or "").upper()).split())
+
+
+def classify_accomplishment_type(app_type: str | None) -> str:
+    t = _normalize_app_type(app_type)
+    # pad with spaces so short keywords ("CPP", "GLE") only match whole words
+    padded = f" {t} "
+    for label, keywords in _ACCOMPLISHMENT_TYPE_RULES:
+        if any(f" {k} " in padded or k in t for k in keywords if len(k) > 4) or any(
+            f" {k} " in padded for k in keywords if len(k) <= 4
+        ):
+            return label
+    return "Others"
+
+
+def _is_report_evaluator(unit_name: str | None, role: str | None) -> bool:
+    """Same rule as the FE 'In Progress by Year' table: supervisors and
+    statisticians are not evaluators; the S&E unit only counts plain S&E."""
+    r = (role or "").strip().lower()
+    if _re.search(r"safety\s*&\s*efficacy", unit_name or "", _re.I):
+        return r == "s&e"
+    return "supervisor" not in r and "statistician" not in r
+
+
+def _month_keys(start: date, end: date) -> List[str]:
+    keys = []
+    y, m = start.year, start.month
+    while (y, m) <= (end.year, end.month):
+        keys.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    return keys
+
+
+def get_lrd_accomplishment_report(
+    db: Session,
+    *,
+    date_from: str | None,
+    date_to: str | None,
+    p1_from: str | None,
+    p1_to: str | None,
+    p2_from: str | None,
+    p2_to: str | None,
+) -> dict:
+    """
+    Per-team report built from the EVALUATORS' output only.
+
+    received     = distinct applications received by center (in range) that
+                   were routed to an evaluator of the team.
+    accomplished = distinct applications an evaluator of the team finished
+                   (done status) with accomplished_date in range. If an
+                   application comes back to the team, only the EARLIEST
+                   finish is counted.
+
+    Two things are returned per team (and overall):
+      - Jan–Nov style range: total, per type, per month
+      - the two supervisor periods: received vs accomplished
+    """
+    today = date.today()
+    d_from = _parse_iso_day(date_from) or date(today.year, 1, 1)
+    d_to = _parse_iso_day(date_to) or date(today.year, 11, 30)
+
+    period_defs = []
+    for key, pf, pt in (("p1", p1_from, p1_to), ("p2", p2_from, p2_to)):
+        a, b = _parse_iso_day(pf), _parse_iso_day(pt)
+        if a and b:
+            period_defs.append((key, a, b))
+
+    # One fetch window that covers the main range AND both periods
+    lo = min([d_from] + [a for _, a, _ in period_defs])
+    hi = max([d_to] + [b for _, _, b in period_defs])
+    months = _month_keys(d_from, d_to)
+
+    # ── Teams + evaluators ──
+    units: dict = {}
+    pairs = set()  # (unit_id, evaluator user_id)
+    for a in get_all_active_lead_assignments(db):
+        unit = a.unit
+        u = units.setdefault(
+            a.unit_id,
+            {
+                "unit_id": a.unit_id,
+                "unit_name": unit.name if unit else "",
+                "supervisors": [],
+                "unit_head": (
+                    f"{unit.lead.first_name} {unit.lead.surname}".strip()
+                    if unit and unit.lead
+                    else ""
+                ),
+                "evaluator_ids": set(),
+            },
+        )
+        role = a.group.name if a.group else ""
+        name = f"{a.member.first_name} {a.member.surname}".strip() if a.member else ""
+        if "supervisor" in role.lower() and name:
+            u["supervisors"].append(name)
+        if _is_report_evaluator(u["unit_name"], role):
+            u["evaluator_ids"].add(a.member_user_id)
+            pairs.add((a.unit_id, a.member_user_id))
+
+    step_expr = func.upper(func.trim(ApplicationLogs.application_step))
+    status_expr = func.upper(func.trim(ApplicationLogs.application_status))
+
+    def base_query(*cols):
+        return (
+            db.query(LeadAssignment.unit_id, ApplicationLogs.user_id, *cols)
+            .select_from(ApplicationLogs)
+            .join(
+                LeadAssignment,
+                (LeadAssignment.member_user_id == ApplicationLogs.user_id)
+                & (LeadAssignment.is_active == True),  # noqa: E712
+            )
+            .join(MainDB, ApplicationLogs.main_db_id == MainDB.DB_ID)
+            .filter(step_expr.in_(_EVALUATOR_STEPS))
+        )
+
+    cnt: dict = defaultdict(_Counter)  # unit_id -> Counter
+    unmapped: set = set()
+
+    # ── Received ──
+    received_rows = (
+        base_query(
+            ApplicationLogs.main_db_id, MainDB.DB_APP_TYPE, MainDB.DB_DATE_RECEIVED_CENT
+        )
+        .filter(
+            MainDB.DB_DATE_RECEIVED_CENT >= lo.isoformat(),
+            MainDB.DB_DATE_RECEIVED_CENT <= hi.isoformat(),
+        )
+        .distinct()
+        .all()
+    )
+    seen = set()
+    for unit_id, user_id, main_id, app_type, recv in received_rows:
+        if (unit_id, user_id) not in pairs or (unit_id, main_id) in seen:
+            continue
+        seen.add((unit_id, main_id))
+        day = _parse_iso_day(recv)
+        if not day:
+            continue
+        t = classify_accomplishment_type(app_type)
+        if t == "Others" and (app_type or "").strip():
+            unmapped.add(app_type.strip())
+        if d_from <= day <= d_to:
+            cnt[unit_id][("received", day.strftime("%Y-%m"), t)] += 1
+            cnt[unit_id][
+                ("apptype_received", (app_type or "").strip() or "(blank)")
+            ] += 1
+        for key, a, b in period_defs:
+            if a <= day <= b:
+                cnt[unit_id][("period_received", key)] += 1
+
+    # ── Accomplished (earliest finish per unit + application) ──
+    done_rows = (
+        base_query(
+            ApplicationLogs.main_db_id,
+            MainDB.DB_APP_TYPE,
+            ApplicationLogs.accomplished_date,
+        )
+        .filter(
+            status_expr.in_(_DONE_STATUSES),
+            ApplicationLogs.accomplished_date.isnot(None),
+            ApplicationLogs.accomplished_date >= _dt.combine(lo, _time.min),
+            ApplicationLogs.accomplished_date
+            < _dt.combine(hi + _timedelta(days=1), _time.min),
+            *_log_credit_filters(db, first_se_only=False),
+        )
+        .all()
+    )
+    earliest: dict = {}
+    for unit_id, user_id, main_id, app_type, acc in done_rows:
+        if (unit_id, user_id) not in pairs:
+            continue
+        k = (unit_id, main_id)
+        if k not in earliest or acc < earliest[k][0]:
+            earliest[k] = (acc, app_type)
+
+    for (unit_id, _main_id), (acc, app_type) in earliest.items():
+        day = acc.date()
+        t = classify_accomplishment_type(app_type)
+        if t == "Others" and (app_type or "").strip():
+            unmapped.add(app_type.strip())
+        if d_from <= day <= d_to:
+            cnt[unit_id][("accomplished", day.strftime("%Y-%m"), t)] += 1
+            cnt[unit_id][
+                ("apptype_accomplished", (app_type or "").strip() or "(blank)")
+            ] += 1
+        for key, a, b in period_defs:
+            if a <= day <= b:
+                cnt[unit_id][("period_accomplished", key)] += 1
+
+    def build(counter) -> dict:
+        def zero_pair(m, t):
+            return {
+                "received": counter[("received", m, t)],
+                "accomplished": counter[("accomplished", m, t)],
+            }
+
+        by_type = {
+            t: {
+                "received": sum(counter[("received", m, t)] for m in months),
+                "accomplished": sum(counter[("accomplished", m, t)] for m in months),
+            }
+            for t in ACCOMPLISHMENT_TYPES
+        }
+        monthly = [
+            {
+                "month": m,
+                "received": sum(
+                    counter[("received", m, t)] for t in ACCOMPLISHMENT_TYPES
+                ),
+                "accomplished": sum(
+                    counter[("accomplished", m, t)] for t in ACCOMPLISHMENT_TYPES
+                ),
+                "by_type": {t: zero_pair(m, t) for t in ACCOMPLISHMENT_TYPES},
+            }
+            for m in months
+        ]
+        app_names = sorted(
+            {
+                k[1]
+                for k in counter
+                if k[0] in ("apptype_received", "apptype_accomplished")
+            }
+        )
+        by_app_type = sorted(
+            (
+                {
+                    "app_type": n,
+                    "bucket": classify_accomplishment_type(
+                        None if n == "(blank)" else n
+                    ),
+                    "received": counter[("apptype_received", n)],
+                    "accomplished": counter[("apptype_accomplished", n)],
+                }
+                for n in app_names
+            ),
+            key=lambda r: -(r["received"] + r["accomplished"]),
+        )
+        return {
+            "by_app_type": by_app_type,
+            "total": {
+                "received": sum(v["received"] for v in by_type.values()),
+                "accomplished": sum(v["accomplished"] for v in by_type.values()),
+            },
+            "by_type": by_type,
+            "monthly": monthly,
+            "periods": [
+                {
+                    "key": key,
+                    "received": counter[("period_received", key)],
+                    "accomplished": counter[("period_accomplished", key)],
+                }
+                for key, _a, _b in period_defs
+            ],
+        }
+
+    teams = []
+    overall_counter = _Counter()
+    for unit_id, u in sorted(units.items(), key=lambda kv: kv[1]["unit_name"] or ""):
+        if not u["evaluator_ids"]:
+            continue
+        overall_counter.update(cnt[unit_id])
+        teams.append(
+            {
+                "unit_id": unit_id,
+                "unit_name": u["unit_name"],
+                "supervisors": u["supervisors"]
+                or ([u["unit_head"]] if u["unit_head"] else []),
+                "evaluator_count": len(u["evaluator_ids"]),
+                **build(cnt[unit_id]),
+            }
+        )
+
+    return {
+        "range": {"from": d_from.isoformat(), "to": d_to.isoformat()},
+        "periods": [
+            {"key": k, "from": a.isoformat(), "to": b.isoformat()}
+            for k, a, b in period_defs
+        ],
+        "types": ACCOMPLISHMENT_TYPES,
+        "months": months,
+        "unmapped_app_types": sorted(unmapped),
+        "overall": build(overall_counter),
+        "teams": teams,
+    }
+
+
+# ── LRD accomplishment: task list behind a clicked number ───────────
+def get_lrd_accomplishment_tasks(
+    db: Session,
+    *,
+    metric: str,  # "received" | "accomplished"
+    skip: int = 0,
+    limit: int = 20,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    p1_from: str | None = None,
+    p1_to: str | None = None,
+    p2_from: str | None = None,
+    p2_to: str | None = None,
+    unit_id: int | None = None,
+    bucket: str | None = None,
+    app_type: str | None = None,
+    month: str | None = None,  # "YYYY-MM"
+    period: str | None = None,  # "p1" | "p2"
+    dtn: str | None = None,
+):
+    """
+    Same rows the report counts, one row per (team, application), so the
+    list total always equals the number that was clicked.
+    """
+    import calendar as _calendar
+
+    today = date.today()
+    d_from = _parse_iso_day(date_from) or date(today.year, 1, 1)
+    d_to = _parse_iso_day(date_to) or date(today.year, 11, 30)
+
+    period_defs = {}
+    for key, pf, pt in (("p1", p1_from, p1_to), ("p2", p2_from, p2_to)):
+        a, b = _parse_iso_day(pf), _parse_iso_day(pt)
+        if a and b:
+            period_defs[key] = (a, b)
+
+    # fetch window = same as the report
+    lo = min([d_from] + [a for a, _ in period_defs.values()])
+    hi = max([d_to] + [b for _, b in period_defs.values()])
+
+    # window of the clicked number
+    w_from, w_to = d_from, d_to
+    if period and period in period_defs:
+        w_from, w_to = period_defs[period]
+    elif month and _re.fullmatch(r"\d{4}-\d{2}", month):
+        y, m = int(month[:4]), int(month[5:7])
+        if 1 <= m <= 12:
+            w_from = max(d_from, date(y, m, 1))
+            w_to = min(d_to, date(y, m, _calendar.monthrange(y, m)[1]))
+
+    # ── Teams + evaluator pairs (same rule as the report) ──
+    unit_names: dict = {}
+    pairs = set()
+    for a in get_all_active_lead_assignments(db):
+        uname = a.unit.name if a.unit else ""
+        unit_names.setdefault(a.unit_id, uname)
+        role = a.group.name if a.group else ""
+        if _is_report_evaluator(unit_names[a.unit_id], role):
+            pairs.add((a.unit_id, a.member_user_id))
+
+    step_expr = func.upper(func.trim(ApplicationLogs.application_step))
+    status_expr = func.upper(func.trim(ApplicationLogs.application_status))
+
+    def base_query(*cols):
+        q = (
+            db.query(LeadAssignment.unit_id, ApplicationLogs.user_id, *cols)
+            .select_from(ApplicationLogs)
+            .join(
+                LeadAssignment,
+                (LeadAssignment.member_user_id == ApplicationLogs.user_id)
+                & (LeadAssignment.is_active == True),  # noqa: E712
+            )
+            .join(MainDB, ApplicationLogs.main_db_id == MainDB.DB_ID)
+            .filter(step_expr.in_(_EVALUATOR_STEPS))
+        )
+        if unit_id is not None:
+            q = q.filter(LeadAssignment.unit_id == unit_id)
+        return q
+
+    common = (
+        ApplicationLogs.main_db_id,
+        MainDB.DB_APP_TYPE,
+        MainDB.DB_DTN,
+        MainDB.DB_PROD_BR_NAME,
+        MainDB.DB_ENTRY_TYPE,
+        MainDB.DB_DATE_RECEIVED_CENT,
+    )
+
+    rows: List[dict] = []
+
+    if metric == "received":
+        q = (
+            base_query(*common)
+            .filter(
+                MainDB.DB_DATE_RECEIVED_CENT >= lo.isoformat(),
+                MainDB.DB_DATE_RECEIVED_CENT <= hi.isoformat(),
+            )
+            .order_by(ApplicationLogs.created_at.asc(), ApplicationLogs.id.asc())
+        )
+        seen = set()
+        for u_id, uid, main_id, app, dtn_, brand, entry, recv in q.all():
+            if (u_id, uid) not in pairs or (u_id, main_id) in seen:
+                continue
+            seen.add((u_id, main_id))
+            day = _parse_iso_day(recv)
+            if not day or not (w_from <= day <= w_to):
+                continue
+            rows.append(
+                {
+                    "unit_id": u_id,
+                    "user_id": uid,  # first evaluator who held it
+                    "main_db_id": main_id,
+                    "app_type": app,
+                    "dtn": dtn_,
+                    "brand_name": brand,
+                    "entry_type": entry,
+                    "date_received_center": recv,
+                    "date_accomplished": None,
+                    "sort_date": day.isoformat(),
+                }
+            )
+    else:
+        q = base_query(*common, ApplicationLogs.accomplished_date).filter(
+            status_expr.in_(_DONE_STATUSES),
+            ApplicationLogs.accomplished_date.isnot(None),
+            ApplicationLogs.accomplished_date >= _dt.combine(lo, _time.min),
+            ApplicationLogs.accomplished_date
+            < _dt.combine(hi + _timedelta(days=1), _time.min),
+            *_log_credit_filters(db, first_se_only=False),
+        )
+        earliest: dict = {}
+        for u_id, uid, main_id, app, dtn_, brand, entry, recv, acc in q.all():
+            if (u_id, uid) not in pairs:
+                continue
+            k = (u_id, main_id)
+            if k not in earliest or acc < earliest[k]["acc"]:
+                earliest[k] = {
+                    "acc": acc,
+                    "unit_id": u_id,
+                    "user_id": uid,
+                    "main_db_id": main_id,
+                    "app_type": app,
+                    "dtn": dtn_,
+                    "brand_name": brand,
+                    "entry_type": entry,
+                    "date_received_center": recv,
+                }
+        for e in earliest.values():
+            day = e["acc"].date()
+            if not (w_from <= day <= w_to):
+                continue
+            e["date_accomplished"] = day.isoformat()
+            e["sort_date"] = e["date_accomplished"]
+            rows.append(e)
+
+    # ── Filters from the clicked number ──
+    def app_label(r):
+        return (r["app_type"] or "").strip() or "(blank)"
+
+    if bucket:
+        rows = [
+            r for r in rows if classify_accomplishment_type(r["app_type"]) == bucket
+        ]
+    if app_type:
+        rows = [r for r in rows if app_label(r) == app_type]
+    if dtn:
+        q_ = dtn.strip().lower()
+        rows = [
+            r
+            for r in rows
+            if q_ in str(r["dtn"] or "").lower()
+            or q_ in (r["brand_name"] or "").lower()
+        ]
+
+    rows.sort(key=lambda r: (r["sort_date"], str(r["dtn"] or "")), reverse=True)
+    total = len(rows)
+    page_rows = rows[skip : skip + limit]
+
+    names: dict = {}
+    uids = list({r["user_id"] for r in page_rows if r["user_id"]})
+    if uids:
+        for u in db.query(User).filter(User.id.in_(uids)).all():
+            names[u.id] = f"{u.first_name} {u.surname}".strip()
+
+    data = [
+        {
+            "main_db_id": r["main_db_id"],
+            "db_id": r["main_db_id"],
+            "dtn": r["dtn"],
+            "brand_name": r["brand_name"],
+            "app_type": (r["app_type"] or "").strip() or None,
+            "bucket": classify_accomplishment_type(r["app_type"]),
+            "entry_type": r["entry_type"] or "ORIGINAL",
+            "date_received_center": r["date_received_center"],
+            "date_accomplished": r["date_accomplished"],
+            "unit_id": r["unit_id"],
+            "unit_name": unit_names.get(r["unit_id"], ""),
+            "member_name": names.get(r["user_id"], "Unknown"),
+        }
+        for r in page_rows
+    ]
+    return data, total
