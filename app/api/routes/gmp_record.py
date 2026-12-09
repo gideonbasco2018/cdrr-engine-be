@@ -177,6 +177,8 @@ def export_filtered_records(
     date_printed_to: Optional[str] = Query(None),
     compliance_docs_date_received_from: Optional[str] = Query(None),
     compliance_docs_date_received_to: Optional[str] = Query(None),
+    decked_date_from: Optional[str] = Query(None),
+    decked_date_to: Optional[str] = Query(None),
     timeline_risk: Optional[str] = Query(None, pattern="^(near|beyond)(,(near|beyond))?$", description="Comma-separated: near, beyond, or near,beyond — same calc as the Tasks page's filter chips"),
     sort_by: str = Query("GMP_DATE_EXCEL_UPLOAD"),
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),
@@ -228,6 +230,8 @@ def export_filtered_records(
         "date_printed_to": date_printed_to,
         "compliance_docs_date_received_from": compliance_docs_date_received_from,
         "compliance_docs_date_received_to": compliance_docs_date_received_to,
+        "decked_date_from": decked_date_from,
+        "decked_date_to": decked_date_to,
         "timeline_risk": timeline_risk,
     }
 
@@ -404,6 +408,8 @@ def get_gmp_queue(
     date_printed_to: Optional[str] = Query(None),
     compliance_docs_date_received_from: Optional[str] = Query(None),
     compliance_docs_date_received_to: Optional[str] = Query(None),
+    decked_date_from: Optional[str] = Query(None),
+    decked_date_to: Optional[str] = Query(None),
     timeline_risk: Optional[str] = Query(None, pattern="^(near|beyond)(,(near|beyond))?$", description="Comma-separated: near, beyond, or near,beyond — same calc as the Tasks page's filter chips"),
     sort_by: str = Query("GMP_DATE_EXCEL_UPLOAD"),
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),
@@ -451,6 +457,8 @@ def get_gmp_queue(
         "date_printed_to": date_printed_to,
         "compliance_docs_date_received_from": compliance_docs_date_received_from,
         "compliance_docs_date_received_to": compliance_docs_date_received_to,
+        "decked_date_from": decked_date_from,
+        "decked_date_to": decked_date_to,
         "timeline_risk": timeline_risk,
     }
 

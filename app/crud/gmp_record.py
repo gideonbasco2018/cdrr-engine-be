@@ -529,6 +529,28 @@ def get_gmp_records(
         if to_value:
             query = query.filter(column <= to_value)
 
+    # Decked date = when the Decker last forwarded the application to the
+    # Evaluator (the newest finished "Decking" log). Logs live on the primary
+    # reference, same as the Decked tab.
+    decked_from = filters.get("decked_date_from")
+    decked_to   = filters.get("decked_date_to")
+    if decked_from or decked_to:
+        decked_sub = (
+            db.query(
+                GMPApplicationLogs.gmp_record_id.label("rid"),
+                func.max(GMPApplicationLogs.accomplished_date).label("decked_at"),
+            )
+            .filter(GMPApplicationLogs.application_step == "Decking")
+            .filter(GMPApplicationLogs.accomplished_date.isnot(None))
+            .group_by(GMPApplicationLogs.gmp_record_id)
+            .subquery()
+        )
+        query = query.join(decked_sub, decked_sub.c.rid == GMPRecord.GMP_ID)
+        if decked_from:
+            query = query.filter(decked_sub.c.decked_at >= f"{decked_from} 00:00:00")
+        if decked_to:
+            query = query.filter(decked_sub.c.decked_at <= f"{decked_to} 23:59:59")
+
     if tab == "decked":
         decked_ids = _decked_subquery(db)
         query = query.filter(
