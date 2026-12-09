@@ -755,6 +755,28 @@ def _get_distinct_values(db: Session, column) -> list:
     return [r[0] for r in rows]
 
 
+OPEN_STATUSES = ("IN PROGRESS", "ON-PROCESS")
+
+
+def _closed_without_release_date():
+    """
+    True for records that have no release date but whose status says they
+    are already closed (e.g. COMPLETED). A blank status or an open status
+    (IN PROGRESS / ON-PROCESS) is NOT treated as closed.
+    """
+    no_release = or_(
+        MainDB.DB_DATE_RELEASED.is_(None),
+        MainDB.DB_DATE_RELEASED == "",
+        MainDB.DB_DATE_RELEASED == "N/A",
+    )
+    return and_(
+        no_release,
+        MainDB.DB_APP_STATUS.isnot(None),
+        func.trim(MainDB.DB_APP_STATUS) != "",
+        func.upper(func.trim(MainDB.DB_APP_STATUS)).notin_(OPEN_STATUSES),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Processing Trend  — monthly received vs released counts
 # ---------------------------------------------------------------------------
@@ -780,7 +802,7 @@ def _period_balances(
     balance never goes below what was actually received.
     """
 
-    def grouped(date_col, require_received=False):
+    def grouped(date_col, require_received=False, exclude_closed=False):
         q = db.query(
             func.date_format(func.str_to_date(date_col, "%Y-%m-%d"), fmt).label(
                 "period"
@@ -793,6 +815,9 @@ def _period_balances(
                 MainDB.DB_DATE_RECEIVED_CENT != "",
                 MainDB.DB_DATE_RECEIVED_CENT != "N/A",
             )
+        if exclude_closed:
+            # Closed records with no release date never count as pending
+            q = q.filter(~_closed_without_release_date())
         q = _build_processing_filters(
             q,
             None,
@@ -806,7 +831,7 @@ def _period_balances(
         )
         return {p: int(c) for p, c in q.group_by("period").all() if p}
 
-    recv = grouped(MainDB.DB_DATE_RECEIVED_CENT)
+    recv = grouped(MainDB.DB_DATE_RECEIVED_CENT, exclude_closed=True)
     rel = grouped(MainDB.DB_DATE_RELEASED, require_received=True)
 
     balances: dict = {}
@@ -1093,6 +1118,10 @@ def get_processing_records(
         date_col=date_col,
         classification=classification,
     )
+
+    if basis in ("carry_over", "in_progress"):
+        # Same rule as the period balances in the trend table
+        query = query.filter(~_closed_without_release_date())
 
     if basis == "carry_over":
         # received before date_from AND not released before date_from
