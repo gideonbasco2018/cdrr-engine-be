@@ -701,6 +701,18 @@ def get_cpr_trend(
     return {"data": data, "countries": countries, "doc_types": doc_types}
 
 
+def _entry_type_filter(query, entry_types):
+    """
+    Filter by entry type. A NULL / blank entry type counts as ORIGINAL,
+    and matching is case/whitespace-insensitive, so selecting ORIGINAL
+    also returns records with no entry type.
+    """
+    wanted = [e.strip().upper() for e in (entry_types or []) if e and e.strip()]
+    if not wanted:
+        return query
+    return query.filter(_entry_type_expr().in_(wanted))
+
+
 def _build_processing_filters(
     query,
     years: Optional[list],
@@ -722,7 +734,7 @@ def _build_processing_filters(
     if processing_types:
         query = query.filter(MainDB.DB_PROCESSING_TYPE.in_(processing_types))
     if entry_types:
-        query = query.filter(MainDB.DB_ENTRY_TYPE.in_(entry_types))
+        query = _entry_type_filter(query, entry_types)
     if app_statuses:
         query = query.filter(MainDB.DB_APP_STATUS.in_(app_statuses))
     if app_types:
@@ -966,6 +978,8 @@ def get_processing_breakdown(
       - "released": DB_DATE_RELEASED (also excludes records not yet released)
     """
     col = _DIMENSION_MAP.get(dimension, MainDB.DB_TYPE_DOC_RELEASED)
+    if dimension == "entry_type":
+        col = _entry_type_expr()  # NULL / blank grouped under ORIGINAL
 
     # ← NEW: pick the date column based on basis
     date_col = (
@@ -1136,7 +1150,7 @@ def _dropdown_options(db: Session) -> dict:
     return {
         "doc_types": _get_distinct_values(db, MainDB.DB_TYPE_DOC_RELEASED),
         "processing_types": _get_distinct_values(db, MainDB.DB_PROCESSING_TYPE),
-        "entry_types": _get_distinct_values(db, MainDB.DB_ENTRY_TYPE),
+        "entry_types": get_entry_type_options(db),
         "app_statuses": _get_distinct_values(db, MainDB.DB_APP_STATUS),
         "app_types": _get_distinct_values(db, MainDB.DB_APP_TYPE),
         "classifications": _get_distinct_values(
@@ -1191,7 +1205,7 @@ def get_summary(
         if processing_types:
             q = q.filter(MainDB.DB_PROCESSING_TYPE.in_(processing_types))
         if entry_types:
-            q = q.filter(MainDB.DB_ENTRY_TYPE.in_(entry_types))
+            q = _entry_type_filter(q, entry_types)
         if app_statuses:
             q = q.filter(MainDB.DB_APP_STATUS.in_(app_statuses))
         if app_types:  # ← CHANGED
@@ -1428,7 +1442,7 @@ def get_application_status_overview(
     if processing_types:
         query = query.filter(MainDB.DB_PROCESSING_TYPE.in_(processing_types))
     if entry_types:
-        query = query.filter(MainDB.DB_ENTRY_TYPE.in_(entry_types))
+        query = _entry_type_filter(query, entry_types)
     if app_statuses:
         query = query.filter(MainDB.DB_APP_STATUS.in_(app_statuses))
     if app_types:  # ← CHANGED
