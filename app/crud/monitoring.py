@@ -777,6 +777,19 @@ def _closed_without_release_date():
     )
 
 
+def _open_with_release_date():
+    """
+    True for records that have a release date but whose status is still open
+    (IN PROGRESS / ON-PROCESS). The status wins: they stay pending.
+    """
+    return and_(
+        func.upper(func.trim(MainDB.DB_APP_STATUS)).in_(OPEN_STATUSES),
+        MainDB.DB_DATE_RELEASED.isnot(None),
+        MainDB.DB_DATE_RELEASED != "",
+        MainDB.DB_DATE_RELEASED != "N/A",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Processing Trend  — monthly received vs released counts
 # ---------------------------------------------------------------------------
@@ -802,7 +815,12 @@ def _period_balances(
     balance never goes below what was actually received.
     """
 
-    def grouped(date_col, require_received=False, exclude_closed=False):
+    def grouped(
+        date_col,
+        require_received=False,
+        exclude_closed=False,
+        exclude_open_released=False,
+    ):
         q = db.query(
             func.date_format(func.str_to_date(date_col, "%Y-%m-%d"), fmt).label(
                 "period"
@@ -818,6 +836,9 @@ def _period_balances(
         if exclude_closed:
             # Closed records with no release date never count as pending
             q = q.filter(~_closed_without_release_date())
+        if exclude_open_released:
+            # Status still open -> not released yet, even with a release date
+            q = q.filter(~_open_with_release_date())
         q = _build_processing_filters(
             q,
             None,
@@ -832,7 +853,9 @@ def _period_balances(
         return {p: int(c) for p, c in q.group_by("period").all() if p}
 
     recv = grouped(MainDB.DB_DATE_RECEIVED_CENT, exclude_closed=True)
-    rel = grouped(MainDB.DB_DATE_RELEASED, require_received=True)
+    rel = grouped(
+        MainDB.DB_DATE_RELEASED, require_received=True, exclude_open_released=True
+    )
 
     balances: dict = {}
     run_recv = run_rel = 0
@@ -915,6 +938,8 @@ def get_processing_trend(
         date_col=MainDB.DB_DATE_RELEASED,
         classification=classification,  # ← NEW
     )
+    # IN PROGRESS with a release date is not counted as released
+    released_q = released_q.filter(~_open_with_release_date())
     if date_from:
         released_q = released_q.filter(
             func.date(func.str_to_date(MainDB.DB_DATE_RELEASED, "%Y-%m-%d"))
@@ -1023,6 +1048,7 @@ def get_processing_breakdown(
             MainDB.DB_DATE_RELEASED.isnot(None),
             MainDB.DB_DATE_RELEASED != "",
             MainDB.DB_DATE_RELEASED != "N/A",
+            ~_open_with_release_date(),
         )
 
     query = _build_processing_filters(
@@ -1119,6 +1145,10 @@ def get_processing_records(
         classification=classification,
     )
 
+    if basis == "released":
+        # Same rule as the Released column: open status is not released
+        query = query.filter(~_open_with_release_date())
+
     if basis in ("carry_over", "in_progress"):
         # Same rule as the period balances in the trend table
         query = query.filter(~_closed_without_release_date())
@@ -1128,14 +1158,22 @@ def get_processing_records(
         if date_from:
             query = query.filter(
                 func.date(parsed) < date_from,
-                or_(rel_parsed.is_(None), func.date(rel_parsed) >= date_from),
+                or_(
+                    rel_parsed.is_(None),
+                    func.date(rel_parsed) >= date_from,
+                    _open_with_release_date(),
+                ),
             )
     elif basis == "in_progress":
         # received up to date_to AND not released up to date_to
         if date_to:
             query = query.filter(
                 func.date(parsed) <= date_to,
-                or_(rel_parsed.is_(None), func.date(rel_parsed) > date_to),
+                or_(
+                    rel_parsed.is_(None),
+                    func.date(rel_parsed) > date_to,
+                    _open_with_release_date(),
+                ),
             )
     else:
         if date_from:
@@ -1298,6 +1336,8 @@ def get_summary(
         MainDB.DB_DATE_RELEASED != "",
         MainDB.DB_DATE_RELEASED != "N/A",
     )
+    # IN PROGRESS with a release date is not counted as processed
+    proc_q = proc_q.filter(~_open_with_release_date())
     if date_from:
         proc_q = proc_q.filter(
             func.date(func.str_to_date(MainDB.DB_DATE_RELEASED, "%Y-%m-%d"))
