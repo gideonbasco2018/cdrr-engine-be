@@ -509,6 +509,7 @@ def get_analytics_trend_records(
     status: str = None,
     doc_type: str = None,
     entry_types: str = None,
+    app_types: str = None,
     classification: str = None,
     received_from=None,
     received_to=None,
@@ -516,14 +517,18 @@ def get_analytics_trend_records(
     released_to=None,
 ) -> dict:
     """
-    kind: received | released                       (line chart points / legend)
-          received_released | received_in_progress
-          | received_other                          (donut slices)
-    bucket: the clicked year (when year == "All") or month (when a year is set).
+    kind: received | released | received_released | received_in_progress | received_other
+    bucket: the clicked year (when several years) or month (when one year is set).
     """
 
     scope, d = _trend_scope(kind, years, month, prescription, bucket)
     scope += _date_range_conds(received_from, received_to, released_from, released_to)
+
+    app_key = _app_key_expr()
+    app_list = _entry_keys(app_types)
+    scope_no_app = list(scope)
+    if app_list:
+        scope.append(app_key.in_(app_list))
 
     doc_key = _doc_key_expr()
     status_key = _status_key_expr()
@@ -623,6 +628,17 @@ def get_analytics_trend_records(
     )
     entry_type_counts = _sorted_counts(entry_rows)
 
+    app_rows = (
+        narrowed(
+            db.query(app_key.label("k"), func.count(MainDB.DB_ID).label("n")).filter(
+                *scope_no_app
+            )
+        )
+        .group_by("k")
+        .all()
+    )
+    app_type_counts = _sorted_counts(app_rows)
+
     def _d(v):
         return str(v)[:10] if v else None
 
@@ -633,6 +649,7 @@ def get_analytics_trend_records(
         "status_counts": status_counts,
         "doc_type_counts": doc_type_counts,
         "entry_type_counts": entry_type_counts,
+        "app_type_counts": app_type_counts,
         "class_counts": class_counts,
         "data": [
             {
@@ -667,6 +684,7 @@ def get_analytics_trend_timeline(
     status: str = None,
     doc_type: str = None,
     entry_types: str = None,
+    app_types: str = None,
     classification: str = None,
 ) -> dict:
     import calendar
@@ -688,6 +706,9 @@ def get_analytics_trend_timeline(
     entry_key = _entry_key_expr()
     entry_list = _entry_keys(entry_types)
 
+    app_key = _app_key_expr()
+    app_list = _entry_keys(app_types)
+
     def narrowed(q):
         if search:
             q = q.filter(func.concat(MainDB.DB_DTN, "").like(f"%{search}%"))
@@ -699,6 +720,8 @@ def get_analytics_trend_timeline(
             q = q.filter(class_key == classification)
         if entry_list:
             q = q.filter(entry_key.in_(entry_list))
+        if app_list:
+            q = q.filter(app_key.in_(app_list))
         return q
 
     if group_by == "day" and bucket_year and bucket_month:
@@ -1214,6 +1237,16 @@ def _entry_keys(entry_types):
     return [k for k in str(entry_types or "").split("|") if k]
 
 
+def _app_key_expr():
+    """Normalized application-type key. Upper-cased, blank -> __NONE__."""
+    upper = func.upper(func.trim(MainDB.DB_APP_TYPE))
+    return case(
+        (MainDB.DB_APP_TYPE.is_(None), "__NONE__"),
+        (upper == "", "__NONE__"),
+        else_=upper,
+    )
+
+
 def _sorted_counts(rows):
     return sorted(
         [{"key": r.k, "count": int(r.n or 0)} for r in rows],
@@ -1252,27 +1285,20 @@ def get_analytics_year_records(
     status: str = None,
     doc_type: str = None,
     entry_types: str = None,
+    app_types: str = None,
     received_from=None,
     received_to=None,
     released_from=None,
     released_to=None,
 ) -> dict:
     """
-    List the records behind a Year-by-Year Summary cell.
-
+    Records behind a Year-by-Year Summary cell.
     kind="received": applications received in `year`.
-    kind="released":
-        basis="released" -> released in `year`
-        basis="received" -> received in `year` AND already released
-
-    Optional filters: search (DTN), status (normalized DB_APP_STATUS key),
-    doc_type (normalized DB_TYPE_DOC_RELEASED key).
-
-    Also returns status_counts / doc_type_counts over the WHOLE filtered
-    set (not just the current page). Each facet ignores its own filter so
-    the other options stay selectable.
+    kind="released": basis="released" -> released in `year`;
+                     basis="received" -> received in `year` AND already released.
+    kind="in_progress": received in `year` AND IN PROGRESS.
+    Facets (status / doc type / entry type / application type) ignore their own filter.
     """
-    # "in_progress" is the "received" scope narrowed to IN PROGRESS status
     in_progress_only = kind == "in_progress"
     kind = "received" if kind in ("received", "in_progress") else "released"
     basis = "received" if basis == "received" else "released"
@@ -1327,7 +1353,6 @@ def get_analytics_year_records(
         order_date = rel_date
 
     if in_progress_only:
-        # same status rule as _in_progress_case() so counts match the summary
         scope.append(
             or_(
                 MainDB.DB_APP_STATUS.ilike("IN PROGRESS"),
@@ -1337,9 +1362,15 @@ def get_analytics_year_records(
 
     scope += _date_range_conds(received_from, received_to, released_from, released_to)
 
+    # Application type: filtered scope for rows / other facets, plain scope for its own facet
+    app_key = _app_key_expr()
+    app_list = _entry_keys(app_types)
+    scope_no_app = list(scope)
+    if app_list:
+        scope.append(app_key.in_(app_list))
+
     doc_key = _doc_key_expr()
     status_key = _status_key_expr()
-
     entry_key = _entry_key_expr()
     entry_list = _entry_keys(entry_types)
 
@@ -1366,6 +1397,7 @@ def get_analytics_year_records(
             MainDB.DB_ENTRY_TYPE,
             MainDB.DB_PROD_BR_NAME,
             MainDB.DB_PROD_GEN_NAME,
+            MainDB.DB_APP_TYPE,
         ).filter(*scope)
     )
     total = rows_q.count()
@@ -1376,7 +1408,7 @@ def get_analytics_year_records(
         .all()
     )
 
-    # ── Facet: status counts (ignores status filter) ──
+    # ── Facets ──
     status_rows = (
         narrowed(
             db.query(status_key.label("k"), func.count(MainDB.DB_ID).label("n")).filter(
@@ -1392,7 +1424,6 @@ def get_analytics_year_records(
         key=lambda x: (-x["count"], x["key"]),
     )
 
-    # ── Facet: entry type counts (ignores entry type filter) ──
     entry_rows = (
         narrowed(
             db.query(entry_key.label("k"), func.count(MainDB.DB_ID).label("n")).filter(
@@ -1405,7 +1436,6 @@ def get_analytics_year_records(
     )
     entry_type_counts = _sorted_counts(entry_rows)
 
-    # ── Facet: doc type counts (ignores doc type filter) ──
     doc_rows = (
         narrowed(
             db.query(doc_key.label("k"), func.count(MainDB.DB_ID).label("n")).filter(
@@ -1421,6 +1451,17 @@ def get_analytics_year_records(
         key=lambda x: (-x["count"], x["key"]),
     )
 
+    app_rows = (
+        narrowed(
+            db.query(app_key.label("k"), func.count(MainDB.DB_ID).label("n")).filter(
+                *scope_no_app
+            )
+        )
+        .group_by("k")
+        .all()
+    )
+    app_type_counts = _sorted_counts(app_rows)
+
     def _d(v):
         return str(v)[:10] if v else None
 
@@ -1431,6 +1472,7 @@ def get_analytics_year_records(
         "status_counts": status_counts,
         "doc_type_counts": doc_type_counts,
         "entry_type_counts": entry_type_counts,
+        "app_type_counts": app_type_counts,
         "data": [
             {
                 "db_id": r.DB_ID,
@@ -1442,6 +1484,7 @@ def get_analytics_year_records(
                 "app_status": r.DB_APP_STATUS or None,
                 "brand_name": r.DB_PROD_BR_NAME or None,
                 "generic_name": r.DB_PROD_GEN_NAME or None,
+                "app_type": r.DB_APP_TYPE or None,
             }
             for r in rows
         ],
@@ -1528,6 +1571,7 @@ def get_analytics_summary_records(
             MainDB.DB_ENTRY_TYPE,
             MainDB.DB_PROD_BR_NAME,
             MainDB.DB_PROD_GEN_NAME,
+            MainDB.DB_APP_TYPE,
             exp_col.label("secpa_exp"),
         )
         .filter(*scope)
