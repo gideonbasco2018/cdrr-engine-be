@@ -704,11 +704,11 @@ def get_cpr_trend(
 def _build_processing_filters(
     query,
     years: Optional[list],
-    doc_type: Optional[str],
-    processing_type: Optional[str],
-    entry_type: Optional[str],
-    app_status: Optional[str],
-    app_types: Optional[list],  # ← CHANGED (was: app_type: Optional[str])
+    doc_types: Optional[list],
+    processing_types: Optional[list],
+    entry_types: Optional[list],
+    app_statuses: Optional[list],
+    app_types: Optional[list],
     date_col,
     classification: Optional[str] = None,
 ):
@@ -717,15 +717,15 @@ def _build_processing_filters(
         query = query.filter(
             func.year(func.str_to_date(date_col, "%Y-%m-%d")).in_(years)
         )
-    if doc_type:
-        query = query.filter(MainDB.DB_TYPE_DOC_RELEASED == doc_type)
-    if processing_type:
-        query = query.filter(MainDB.DB_PROCESSING_TYPE == processing_type)
-    if entry_type:
-        query = query.filter(MainDB.DB_ENTRY_TYPE == entry_type)
-    if app_status:
-        query = query.filter(MainDB.DB_APP_STATUS == app_status)
-    if app_types:  # ← CHANGED
+    if doc_types:
+        query = query.filter(MainDB.DB_TYPE_DOC_RELEASED.in_(doc_types))
+    if processing_types:
+        query = query.filter(MainDB.DB_PROCESSING_TYPE.in_(processing_types))
+    if entry_types:
+        query = query.filter(MainDB.DB_ENTRY_TYPE.in_(entry_types))
+    if app_statuses:
+        query = query.filter(MainDB.DB_APP_STATUS.in_(app_statuses))
+    if app_types:
         query = query.filter(MainDB.DB_APP_TYPE.in_(app_types))
     if classification:
         query = query.filter(MainDB.DB_PROD_CLASS_PRESCRIP == classification)
@@ -746,6 +746,65 @@ def _get_distinct_values(db: Session, column) -> list:
 # ---------------------------------------------------------------------------
 # Processing Trend  — monthly received vs released counts
 # ---------------------------------------------------------------------------
+def _period_balances(
+    db: Session,
+    fmt: str,
+    extra_periods,
+    doc_types,
+    processing_types,
+    entry_types,
+    app_statuses,
+    app_types,
+    classification,
+) -> dict:
+    """
+    For every period: { period: (carry_over, in_progress) }.
+
+    Running balance over ALL records (no year / date filter, only the
+    categorical filters):
+      carry_over  = received before the period - released before the period
+      in_progress = carry_over + received in period - released in period
+    Released records without a valid received date are skipped so the
+    balance never goes below what was actually received.
+    """
+
+    def grouped(date_col, require_received=False):
+        q = db.query(
+            func.date_format(func.str_to_date(date_col, "%Y-%m-%d"), fmt).label(
+                "period"
+            ),
+            func.count(MainDB.DB_ID).label("cnt"),
+        ).filter(date_col.isnot(None), date_col != "", date_col != "N/A")
+        if require_received:
+            q = q.filter(
+                MainDB.DB_DATE_RECEIVED_CENT.isnot(None),
+                MainDB.DB_DATE_RECEIVED_CENT != "",
+                MainDB.DB_DATE_RECEIVED_CENT != "N/A",
+            )
+        q = _build_processing_filters(
+            q,
+            None,
+            doc_types,
+            processing_types,
+            entry_types,
+            app_statuses,
+            app_types,
+            date_col=date_col,
+            classification=classification,
+        )
+        return {p: int(c) for p, c in q.group_by("period").all() if p}
+
+    recv = grouped(MainDB.DB_DATE_RECEIVED_CENT)
+    rel = grouped(MainDB.DB_DATE_RELEASED, require_received=True)
+
+    balances: dict = {}
+    run_recv = run_rel = 0
+    for p in sorted(set(recv) | set(rel) | set(extra_periods)):
+        carry = max(0, run_recv - run_rel)
+        run_recv += recv.get(p, 0)
+        run_rel += rel.get(p, 0)
+        balances[p] = (carry, max(0, run_recv - run_rel))
+    return balances
 
 
 def get_processing_trend(
@@ -753,10 +812,10 @@ def get_processing_trend(
     years: Optional[list] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    doc_type: Optional[str] = None,
-    processing_type: Optional[str] = None,
-    entry_type: Optional[str] = None,
-    app_status: Optional[str] = None,
+    doc_types: Optional[list] = None,
+    processing_types: Optional[list] = None,
+    entry_types: Optional[list] = None,
+    app_statuses: Optional[list] = None,
     app_types: Optional[list] = None,
     classification: Optional[str] = None,
     group_by: str = "month",
@@ -777,10 +836,10 @@ def get_processing_trend(
     received_q = _build_processing_filters(
         received_q,
         years,
-        doc_type,
-        processing_type,
-        entry_type,
-        app_status,
+        doc_types,
+        processing_types,
+        entry_types,
+        app_statuses,
         app_types,
         date_col=MainDB.DB_DATE_RECEIVED_CENT,
         classification=classification,  # ← NEW
@@ -811,10 +870,10 @@ def get_processing_trend(
     released_q = _build_processing_filters(
         released_q,
         years,
-        doc_type,
-        processing_type,
-        entry_type,
-        app_status,
+        doc_types,
+        processing_types,
+        entry_types,
+        app_statuses,
         app_types,
         date_col=MainDB.DB_DATE_RELEASED,
         classification=classification,  # ← NEW
@@ -841,7 +900,27 @@ def get_processing_trend(
             trend_map.setdefault(period, {"received_count": 0, "released_count": 0})
             trend_map[period]["released_count"] = int(cnt)
 
-    data = [{"period": p, **trend_map[p]} for p in sorted(trend_map.keys())]
+    balances = _period_balances(
+        db,
+        fmt,
+        trend_map.keys(),
+        doc_types,
+        processing_types,
+        entry_types,
+        app_statuses,
+        app_types,
+        classification,
+    )
+
+    data = [
+        {
+            "period": p,
+            **trend_map[p],
+            "carry_over": balances[p][0],
+            "in_progress": balances[p][1],
+        }
+        for p in sorted(trend_map.keys())
+    ]
 
     return {
         "data": data,
@@ -868,11 +947,11 @@ def get_processing_breakdown(
     dimension: str = "doc_type",
     basis: str = "received",
     years: Optional[list] = None,
-    doc_type: Optional[str] = None,
-    processing_type: Optional[str] = None,
-    entry_type: Optional[str] = None,
-    app_status: Optional[str] = None,
-    app_types: Optional[list] = None,  # ← CHANGED
+    doc_types: Optional[list] = None,
+    processing_types: Optional[list] = None,
+    entry_types: Optional[list] = None,
+    app_statuses: Optional[list] = None,
+    app_types: Optional[list] = None,
     classification: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
@@ -910,10 +989,10 @@ def get_processing_breakdown(
     query = _build_processing_filters(
         query,
         years,
-        doc_type,
-        processing_type,
-        entry_type,
-        app_status,
+        doc_types,
+        processing_types,
+        entry_types,
+        app_statuses,
         app_types,
         date_col=date_col,  # ← CHANGED: was hardcoded to DB_DATE_RECEIVED_CENT
         classification=classification,
@@ -937,6 +1016,114 @@ def get_processing_breakdown(
         "basis": basis,  # ← NEW: echo back so frontend/UI can confirm
         "data": data,
         **_dropdown_options(db),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Processing Records  — the records behind a Received / Released number
+# ---------------------------------------------------------------------------
+
+
+def get_processing_records(
+    db: Session,
+    basis: str = "received",
+    years: Optional[list] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    doc_types: Optional[list] = None,
+    processing_types: Optional[list] = None,
+    entry_types: Optional[list] = None,
+    app_statuses: Optional[list] = None,
+    app_types: Optional[list] = None,
+    classification: Optional[str] = None,
+    limit: int = 5000,
+) -> dict:
+    """
+    MainDB records whose received date (basis="received") or released date
+    (basis="released") matches years / date_from / date_to, with the same
+    categorical filters used by the trend and breakdown queries.
+    """
+    date_col = (
+        MainDB.DB_DATE_RELEASED if basis == "released" else MainDB.DB_DATE_RECEIVED_CENT
+    )
+    parsed = func.str_to_date(date_col, "%Y-%m-%d")
+    rel_parsed = func.str_to_date(MainDB.DB_DATE_RELEASED, "%Y-%m-%d")
+
+    query = db.query(
+        MainDB.DB_ID,
+        MainDB.DB_DTN,
+        MainDB.DB_PROD_BR_NAME,
+        MainDB.DB_PROD_GEN_NAME,
+        MainDB.DB_APP_TYPE,
+        MainDB.DB_PROD_CLASS_PRESCRIP,
+        MainDB.DB_PROCESSING_TYPE,
+        MainDB.DB_ENTRY_TYPE,
+        MainDB.DB_TYPE_DOC_RELEASED,
+        MainDB.DB_APP_STATUS,
+        MainDB.DB_DATE_RECEIVED_CENT,
+        MainDB.DB_DATE_RELEASED,
+    ).filter(
+        date_col.isnot(None),
+        date_col != "",
+        date_col != "N/A",
+    )
+
+    query = _build_processing_filters(
+        query,
+        years,
+        doc_types,
+        processing_types,
+        entry_types,
+        app_statuses,
+        app_types,
+        date_col=date_col,
+        classification=classification,
+    )
+
+    if basis == "carry_over":
+        # received before date_from AND not released before date_from
+        if date_from:
+            query = query.filter(
+                func.date(parsed) < date_from,
+                or_(rel_parsed.is_(None), func.date(rel_parsed) >= date_from),
+            )
+    elif basis == "in_progress":
+        # received up to date_to AND not released up to date_to
+        if date_to:
+            query = query.filter(
+                func.date(parsed) <= date_to,
+                or_(rel_parsed.is_(None), func.date(rel_parsed) > date_to),
+            )
+    else:
+        if date_from:
+            query = query.filter(func.date(parsed) >= date_from)
+        if date_to:
+            query = query.filter(func.date(parsed) <= date_to)
+
+    total = query.order_by(None).with_entities(func.count(MainDB.DB_ID)).scalar() or 0
+    rows = query.order_by(parsed.desc(), MainDB.DB_ID.desc()).limit(limit).all()
+
+    def _d(v):
+        return str(v)[:10] if v else None
+
+    return {
+        "total": int(total),
+        "data": [
+            {
+                "dtn": str(r.DB_DTN) if r.DB_DTN else None,
+                "brand_name": r.DB_PROD_BR_NAME or None,
+                "generic_name": r.DB_PROD_GEN_NAME or None,
+                "app_type": r.DB_APP_TYPE or None,
+                "classification": r.DB_PROD_CLASS_PRESCRIP or None,
+                "processing_type": r.DB_PROCESSING_TYPE or None,
+                "entry_type": r.DB_ENTRY_TYPE or None,
+                "doc_type_released": r.DB_TYPE_DOC_RELEASED or None,
+                "app_status": r.DB_APP_STATUS or None,
+                "date_received": _d(r.DB_DATE_RECEIVED_CENT),
+                "date_released": _d(r.DB_DATE_RELEASED),
+            }
+            for r in rows
+        ],
     }
 
 
@@ -968,11 +1155,11 @@ def get_summary(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     years: Optional[list] = None,
-    doc_type: Optional[str] = None,
-    processing_type: Optional[str] = None,
-    entry_type: Optional[str] = None,
-    app_status: Optional[str] = None,
-    app_types: Optional[list] = None,  # ← CHANGED
+    doc_types: Optional[list] = None,
+    processing_types: Optional[list] = None,
+    entry_types: Optional[list] = None,
+    app_statuses: Optional[list] = None,
+    app_types: Optional[list] = None,
     classification: Optional[str] = None,
 ) -> dict:
     """
@@ -999,14 +1186,14 @@ def get_summary(
                     years
                 )  # ← CHANGED
             )
-        if doc_type:
-            q = q.filter(MainDB.DB_TYPE_DOC_RELEASED == doc_type)
-        if processing_type:
-            q = q.filter(MainDB.DB_PROCESSING_TYPE == processing_type)
-        if entry_type:
-            q = q.filter(MainDB.DB_ENTRY_TYPE == entry_type)
-        if app_status:
-            q = q.filter(MainDB.DB_APP_STATUS == app_status)
+        if doc_types:
+            q = q.filter(MainDB.DB_TYPE_DOC_RELEASED.in_(doc_types))
+        if processing_types:
+            q = q.filter(MainDB.DB_PROCESSING_TYPE.in_(processing_types))
+        if entry_types:
+            q = q.filter(MainDB.DB_ENTRY_TYPE.in_(entry_types))
+        if app_statuses:
+            q = q.filter(MainDB.DB_APP_STATUS.in_(app_statuses))
         if app_types:  # ← CHANGED
             q = q.filter(MainDB.DB_APP_TYPE.in_(app_types))
         if classification:  # ← NEW
@@ -1159,11 +1346,11 @@ def get_application_status_overview(
     years: Optional[list] = None,  # ← CHANGED (was: year: Optional[int])
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    doc_type: Optional[str] = None,
-    processing_type: Optional[str] = None,
-    entry_type: Optional[str] = None,
-    app_status: Optional[str] = None,
-    app_types: Optional[list] = None,  # ← CHANGED
+    doc_types: Optional[list] = None,
+    processing_types: Optional[list] = None,
+    entry_types: Optional[list] = None,
+    app_statuses: Optional[list] = None,
+    app_types: Optional[list] = None,
     classification: Optional[str] = None,
 ) -> dict:
     query = (
@@ -1236,14 +1423,14 @@ def get_application_status_overview(
             )
         )
 
-    if doc_type:
-        query = query.filter(MainDB.DB_TYPE_DOC_RELEASED == doc_type)
-    if processing_type:
-        query = query.filter(MainDB.DB_PROCESSING_TYPE == processing_type)
-    if entry_type:
-        query = query.filter(MainDB.DB_ENTRY_TYPE == entry_type)
-    if app_status:
-        query = query.filter(MainDB.DB_APP_STATUS == app_status)
+    if doc_types:
+        query = query.filter(MainDB.DB_TYPE_DOC_RELEASED.in_(doc_types))
+    if processing_types:
+        query = query.filter(MainDB.DB_PROCESSING_TYPE.in_(processing_types))
+    if entry_types:
+        query = query.filter(MainDB.DB_ENTRY_TYPE.in_(entry_types))
+    if app_statuses:
+        query = query.filter(MainDB.DB_APP_STATUS.in_(app_statuses))
     if app_types:  # ← CHANGED
         query = query.filter(MainDB.DB_APP_TYPE.in_(app_types))
     if classification:  # ← NEW

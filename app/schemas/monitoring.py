@@ -128,6 +128,8 @@ class ProcessingTrendItem(BaseModel):
     period: str  # e.g. "2025-01" (monthly) or "2025" (yearly)
     received_count: int = 0  # records where DB_DATE_RECEIVED_CENT falls in period
     released_count: int = 0  # records where DB_DATE_RELEASED falls in period
+    carry_over: int = 0  # received before the period, still unreleased at its start
+    in_progress: int = 0  # carry_over + received - released (balance at period end)
 
 
 class ProcessingTrendResponse(BaseModel):

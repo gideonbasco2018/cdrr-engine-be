@@ -362,43 +362,37 @@ def processing_trend_endpoint(
         None, description="One or more years to filter by, e.g. ?years=2025&years=2026"
     ),
     date_from: Optional[str] = Query(
-        None, description="Lower bound on DB_DATE_RECEIVED_CENT (YYYY-MM-DD)"
+        None, description="Lower bound on the date (YYYY-MM-DD)"
     ),
     date_to: Optional[str] = Query(
-        None, description="Upper bound on DB_DATE_RECEIVED_CENT (YYYY-MM-DD)"
+        None, description="Upper bound on the date (YYYY-MM-DD)"
     ),
-    doc_type: Optional[str] = Query(None),
-    processing_type: Optional[str] = Query(None),
-    entry_type: Optional[str] = Query(None),
-    app_status: Optional[str] = Query(None),
-    app_types: Optional[List[str]] = Query(
-        None, description="One or more application types to filter by"
-    ),
+    doc_types: Optional[List[str]] = Query(None),
+    processing_types: Optional[List[str]] = Query(None),
+    entry_types: Optional[List[str]] = Query(None),
+    app_statuses: Optional[List[str]] = Query(None),
+    app_types: Optional[List[str]] = Query(None),
     classification: Optional[str] = Query(
         None, description="Filter by DB_PROD_CLASS_PRESCRIP"
-    ),  # ← NEW
+    ),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """
     Get received vs released counts over time, grouped by month or year.
-
-    Supports restricting to a single year, a custom date range on
-    DB_DATE_RECEIVED_CENT, and the same set of categorical filters
-    (doc type, processing type, entry type, app status, app type)
-    used by the processing breakdown endpoint.
+    Every categorical filter accepts multiple values.
     """
     return crud_monitoring.get_processing_trend(
         db=db,
         years=years,
         date_from=date_from,
         date_to=date_to,
-        doc_type=doc_type,
-        processing_type=processing_type,
-        entry_type=entry_type,
-        app_status=app_status,
+        doc_types=doc_types,
+        processing_types=processing_types,
+        entry_types=entry_types,
+        app_statuses=app_statuses,
         app_types=app_types,
-        classification=classification,  # ← NEW
+        classification=classification,
         group_by=group_by,
     )
 
@@ -406,8 +400,6 @@ def processing_trend_endpoint(
 # ---------------------------------------------------------------------------
 # Processing Breakdown  — count grouped by one categorical dimension
 # ---------------------------------------------------------------------------
-
-
 @router.get(
     "/processing-breakdown",
     response_model=ProcessingBreakdownResponse,
@@ -417,59 +409,83 @@ def processing_breakdown_endpoint(
     dimension: str = Query(
         "doc_type",
         regex="^(doc_type|processing_type|entry_type|app_status|app_type|classification)$",
-        description=(
-            "Column to group by: "
-            "doc_type | processing_type | entry_type | app_status | app_type | classification"
-        ),
     ),
-    basis: str = Query(  # ← NEW
+    basis: str = Query(
         "received",
         regex="^(received|released)$",
-        description="Which date anchors the filters: received (DB_DATE_RECEIVED_CENT) or released (DB_DATE_RELEASED)",
+        description="Which date anchors the filters: received or released",
     ),
-    years: Optional[List[int]] = Query(
-        None, description="One or more years to filter by, e.g. ?years=2025&years=2026"
-    ),
-    date_from: Optional[str] = Query(
-        None, description="Lower bound on the chosen basis date (YYYY-MM-DD)"
-    ),
-    date_to: Optional[str] = Query(
-        None, description="Upper bound on the chosen basis date (YYYY-MM-DD)"
-    ),
-    doc_type: Optional[str] = Query(None, description="Filter by DB_TYPE_DOC_RELEASED"),
-    processing_type: Optional[str] = Query(
-        None, description="Filter by DB_PROCESSING_TYPE"
-    ),
-    entry_type: Optional[str] = Query(None, description="Filter by DB_ENTRY_TYPE"),
-    app_status: Optional[str] = Query(None, description="Filter by DB_APP_STATUS"),
-    app_types: Optional[List[str]] = Query(
-        None, description="One or more application types to filter by"
-    ),
-    classification: Optional[str] = Query(
-        None, description="Filter by DB_PROD_CLASS_PRESCRIP"
-    ),
+    years: Optional[List[int]] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    doc_types: Optional[List[str]] = Query(None),
+    processing_types: Optional[List[str]] = Query(None),
+    entry_types: Optional[List[str]] = Query(None),
+    app_statuses: Optional[List[str]] = Query(None),
+    app_types: Optional[List[str]] = Query(None),
+    classification: Optional[str] = Query(None),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Groups MainDB records by one categorical column and returns a sorted list
-    of `{ label, count }` pairs — ready to feed a pie or horizontal bar chart.
-
-    The same five filter dropdowns are returned alongside the data.
-    """
     return crud_monitoring.get_processing_breakdown(
         db=db,
         dimension=dimension,
         basis=basis,
         years=years,
-        doc_type=doc_type,
-        processing_type=processing_type,
-        entry_type=entry_type,
-        app_status=app_status,
+        doc_types=doc_types,
+        processing_types=processing_types,
+        entry_types=entry_types,
+        app_statuses=app_statuses,
         app_types=app_types,
         classification=classification,
         date_from=date_from,
         date_to=date_to,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Processing Records  — the applications behind a Received / Released number
+# ---------------------------------------------------------------------------
+@router.get(
+    "/processing-records",
+    summary="Application records behind a Received / Released count (drill-down)",
+)
+def processing_records_endpoint(
+    basis: str = Query(
+        "received", regex="^(received|released|carry_over|in_progress)$"
+    ),
+    years: Optional[List[int]] = Query(None),
+    date_from: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    date_to: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    doc_types: Optional[List[str]] = Query(None),
+    processing_types: Optional[List[str]] = Query(None),
+    entry_types: Optional[List[str]] = Query(None),
+    app_statuses: Optional[List[str]] = Query(None),
+    app_types: Optional[List[str]] = Query(None),
+    classification: Optional[str] = Query(None),
+    limit: int = Query(5000, ge=1, le=20000),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Returns { total, data } where data is the list of MainDB records whose
+    date (received or released, per `basis`) falls in the given range and
+    which match the categorical filters. `total` is the full match count;
+    `data` is capped at `limit` rows.
+    """
+    return crud_monitoring.get_processing_records(
+        db=db,
+        basis=basis,
+        years=years,
+        date_from=date_from,
+        date_to=date_to,
+        doc_types=doc_types,
+        processing_types=processing_types,
+        entry_types=entry_types,
+        app_statuses=app_statuses,
+        app_types=app_types,
+        classification=classification,
+        limit=limit,
     )
 
 
@@ -481,34 +497,25 @@ def processing_breakdown_endpoint(
 def summary_endpoint(
     date_from: Optional[str] = Query(None, description="YYYY-MM-DD"),
     date_to: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    years: Optional[List[int]] = Query(
-        None, description="One or more years to filter by, e.g. ?years=2025&years=2026"
-    ),
-    doc_type: Optional[str] = Query(None),
-    processing_type: Optional[str] = Query(None),
-    entry_type: Optional[str] = Query(None),
-    app_status: Optional[str] = Query(None),
-    app_types: Optional[List[str]] = Query(
-        None, description="One or more application types to filter by"
-    ),
-    classification: Optional[str] = Query(None),  # ← NEW
+    years: Optional[List[int]] = Query(None),
+    doc_types: Optional[List[str]] = Query(None),
+    processing_types: Optional[List[str]] = Query(None),
+    entry_types: Optional[List[str]] = Query(None),
+    app_statuses: Optional[List[str]] = Query(None),
+    app_types: Optional[List[str]] = Query(None),
+    classification: Optional[str] = Query(None),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Get carry over, received, processed, and pending counts broken
-    down per application type, within the given date range and
-    optional categorical filters.
-    """
     return crud_monitoring.get_summary(
         db=db,
         date_from=date_from,
         date_to=date_to,
         years=years,
-        doc_type=doc_type,
-        processing_type=processing_type,
-        entry_type=entry_type,
-        app_status=app_status,
+        doc_types=doc_types,
+        processing_types=processing_types,
+        entry_types=entry_types,
+        app_statuses=app_statuses,
         app_types=app_types,
         classification=classification,
     )
@@ -522,28 +529,18 @@ def summary_endpoint(
 def application_status_overview_endpoint(
     user_id: Optional[int] = Query(None),
     group_id: Optional[int] = Query(None),
-    years: Optional[List[int]] = Query(
-        None, description="One or more years to filter by, e.g. ?years=2025&years=2026"
-    ),
+    years: Optional[List[int]] = Query(None),
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
-    doc_type: Optional[str] = Query(None),
-    processing_type: Optional[str] = Query(None),
-    entry_type: Optional[str] = Query(None),
-    app_status: Optional[str] = Query(None),
-    app_types: Optional[List[str]] = Query(
-        None, description="One or more application types to filter by"
-    ),
-    classification: Optional[str] = Query(None),  # ← NEW
+    doc_types: Optional[List[str]] = Query(None),
+    processing_types: Optional[List[str]] = Query(None),
+    entry_types: Optional[List[str]] = Query(None),
+    app_statuses: Optional[List[str]] = Query(None),
+    app_types: Optional[List[str]] = Query(None),
+    classification: Optional[str] = Query(None),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Get the count of IN PROGRESS applications grouped by workflow step,
-    optionally filtered by user, group, year, date range, and the
-    standard categorical filters (doc type, processing type, entry
-    type, app status, app type).
-    """
     return crud_monitoring.get_application_status_overview(
         db=db,
         user_id=user_id,
@@ -551,12 +548,12 @@ def application_status_overview_endpoint(
         years=years,
         date_from=date_from,
         date_to=date_to,
-        doc_type=doc_type,
-        processing_type=processing_type,
-        entry_type=entry_type,
-        app_status=app_status,
+        doc_types=doc_types,
+        processing_types=processing_types,
+        entry_types=entry_types,
+        app_statuses=app_statuses,
         app_types=app_types,
-        classification=classification,  # ← NEW
+        classification=classification,
     )
 
 
