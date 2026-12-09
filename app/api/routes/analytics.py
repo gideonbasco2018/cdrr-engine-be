@@ -156,6 +156,9 @@ def get_trend_records(
     entry_types: str = Query(
         None, description="Pipe-separated entry types; __NONE__ = blank"
     ),
+    app_types: str = Query(
+        None, description="Pipe-separated application types; __NONE__ = blank"
+    ),
     classification: str = Query(None, description="Product class, or __NONE__"),
     received_from: date = Query(None),
     received_to: date = Query(None),
@@ -176,6 +179,7 @@ def get_trend_records(
         status=status,
         doc_type=doc_type,
         entry_types=entry_types,
+        app_types=app_types,
         classification=classification,
         received_from=received_from,
         received_to=received_to,
@@ -204,6 +208,9 @@ def get_trend_timeline(
     entry_types: str = Query(
         None, description="Pipe-separated entry types; __NONE__ = blank"
     ),
+    app_types: str = Query(
+        None, description="Pipe-separated application types; __NONE__ = blank"
+    ),
     classification: str = Query(None, description="Product class, or __NONE__"),
     db: Session = Depends(get_db),
 ):
@@ -222,6 +229,7 @@ def get_trend_timeline(
         status=status,
         doc_type=doc_type,
         entry_types=entry_types,
+        app_types=app_types,
         classification=classification,
     )
 
@@ -338,6 +346,9 @@ def get_year_summary_records(
     entry_types: str = Query(
         None, description="Pipe-separated entry types; __NONE__ = blank"
     ),
+    app_types: str = Query(
+        None, description="Pipe-separated application types; __NONE__ = blank"
+    ),
     received_from: date = Query(None),
     received_to: date = Query(None),
     released_from: date = Query(None),
@@ -355,6 +366,7 @@ def get_year_summary_records(
         status=status,
         doc_type=doc_type,
         entry_types=entry_types,
+        app_types=app_types,
         received_from=received_from,
         received_to=received_to,
         released_from=released_from,
