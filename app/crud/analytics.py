@@ -1739,6 +1739,80 @@ def get_analytics_in_progress_as_of(
     }
 
 
+def get_analytics_in_progress_daily_reduction(
+    db: Session,
+    year: int,
+    date_a,
+    date_b,
+) -> dict:
+    """
+    Net reduction of the In Progress backlog for each day in (date_a, date_b].
+
+    reduced(D) = pending(D - 1) - pending(D), using the same "pending on D"
+    rule as get_analytics_in_progress_as_of, so the sum of all days equals
+    (count as of date_a) - (count as of date_b).
+
+    Per day this works out to:
+      + applications received in `year` and released on D (received before D)
+      - applications received on D that are still pending after D
+    """
+    rec = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
+    rel = func.str_to_date(func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d")
+    rec_valid = _valid_date_cond(MainDB.DB_DATE_RECEIVED_CENT)
+    rel_valid = _valid_date_cond(MainDB.DB_DATE_RELEASED)
+    year_scope = [rec_valid, func.year(rec) == int(year)]
+
+    released_rows = (
+        db.query(rel.label("d"), func.count(MainDB.DB_ID).label("n"))
+        .filter(
+            *year_scope,
+            _is_completed(),
+            rel_valid,
+            rel > date_a,
+            rel <= date_b,
+            rec < rel,
+        )
+        .group_by("d")
+        .all()
+    )
+
+    arrived_rows = (
+        db.query(rec.label("d"), func.count(MainDB.DB_ID).label("n"))
+        .filter(
+            *year_scope,
+            rec > date_a,
+            rec <= date_b,
+            or_(
+                _is_in_progress(),
+                and_(_is_completed(), rel_valid, rel > rec),
+            ),
+        )
+        .group_by("d")
+        .all()
+    )
+
+    reduced = {}
+    for r in released_rows:
+        if r.d is None:
+            continue
+        key = str(r.d)
+        reduced[key] = reduced.get(key, 0) + int(r.n or 0)
+    for r in arrived_rows:
+        if r.d is None:
+            continue
+        key = str(r.d)
+        reduced[key] = reduced.get(key, 0) - int(r.n or 0)
+
+    data = [{"date": k, "reduced": v} for k, v in sorted(reduced.items()) if v != 0]
+    return {
+        "year": int(year),
+        "date_a": str(date_a),
+        "date_b": str(date_b),
+        "total": sum(x["reduced"] for x in data),
+        "data": data,
+    }
+
+
 def _quality_exprs():
     """(rec_ok, rel_ok, doc_ok, expects, expects_doc, complete, ref_year, timeline_ok)."""
     rec_date = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")

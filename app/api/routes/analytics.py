@@ -411,6 +411,22 @@ def get_in_progress_as_of(
     )
 
 
+@router.get("/in-progress-as-of/daily")
+def get_in_progress_daily_reduction(
+    year: int = Query(..., ge=2000, le=2100),
+    date_a: date = Query(..., description="Baseline date (excluded)"),
+    date_b: date = Query(..., description="Compare date (included)"),
+    db: Session = Depends(get_db),
+):
+    if date_a > date_b:
+        raise HTTPException(
+            status_code=400, detail="date_a must be on or before date_b"
+        )
+    return crud_analytics.get_analytics_in_progress_daily_reduction(
+        db, year=year, date_a=date_a, date_b=date_b
+    )
+
+
 @router.get("/data-quality")
 def get_data_quality(db: Session = Depends(get_db)):
     return {"data": crud_analytics.get_analytics_data_quality(db)}
