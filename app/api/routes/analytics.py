@@ -716,15 +716,42 @@ def get_top_country_records(
     )
 
 
+@router.get("/hiring-impact/filter-options")
+def get_hiring_impact_filter_options_route(db: Session = Depends(get_db)):
+    return crud_analytics.get_capacity_filter_options(db)
+
+
 @router.get("/hiring-impact")
 def get_hiring_impact_route(
     date_from: str = Query(..., description="First month, YYYY-MM"),
     date_to: str = Query(..., description="Last month, YYYY-MM"),
+    entry_types: str = Query(
+        None, description="Pipe-separated entry types; __NONE__ = blank"
+    ),
+    app_types: str = Query(
+        None, description="Pipe-separated application types; __NONE__ = blank"
+    ),
+    classifications: str = Query(
+        None, description="Pipe-separated product classes; __NONE__ = blank"
+    ),
+    statuses: str = Query(
+        None, description="Pipe-separated app statuses; __NONE__ = blank"
+    ),
+    processing_types: str = Query(
+        None, description="Pipe-separated processing types; __NONE__ = blank"
+    ),
     db: Session = Depends(get_db),
 ):
     try:
         data = crud_hiring_impact.get_hiring_impact_series(
-            db, date_from=date_from, date_to=date_to
+            db,
+            date_from=date_from,
+            date_to=date_to,
+            entry_types=entry_types,
+            app_types=app_types,
+            classifications=classifications,
+            statuses=statuses,
+            processing_types=processing_types,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

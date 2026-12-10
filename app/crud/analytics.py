@@ -2444,3 +2444,70 @@ def get_analytics_frp_tat_outliers(
         "extreme": sum(1 for r in result if r["issue"] == "extreme_tat"),
         "data": result,
     }
+
+
+def _entry_orig_expr():
+    """Entry-type key for Capacity Impact. Blank / NULL counts as ORIGINAL
+    (same rule as the Processing Trend)."""
+    return func.upper(
+        func.coalesce(func.nullif(func.trim(MainDB.DB_ENTRY_TYPE), ""), "ORIGINAL")
+    )
+
+
+# ── 10. Capacity Impact filters ───────────────────────────────
+def _proc_key_expr():
+    """Processing-type key. Trimmed (case kept), blank -> __NONE__."""
+    t = func.trim(MainDB.DB_PROCESSING_TYPE)
+    return case(
+        (MainDB.DB_PROCESSING_TYPE.is_(None), "__NONE__"),
+        (t == "", "__NONE__"),
+        else_=t,
+    )
+
+
+def capacity_filter_conds(
+    entry_types=None,
+    app_types=None,
+    classifications=None,
+    statuses=None,
+    processing_types=None,
+):
+    """
+    SQLAlchemy conditions for the Capacity Impact filters.
+    Every argument is a pipe-separated string ('A|B'); '__NONE__' = blank.
+    Empty / None means no filter on that field.
+    Use as: query.filter(*capacity_filter_conds(...))
+    """
+    pairs = (
+        (_entry_orig_expr(), entry_types),
+        (_app_key_expr(), app_types),
+        (_class_key_expr(), classifications),
+        (_status_key_expr(), statuses),
+        (_proc_key_expr(), processing_types),
+    )
+    conds = []
+    for expr, raw in pairs:
+        keys = _entry_keys(raw)
+        if keys:
+            conds.append(expr.in_(keys))
+    return conds
+
+
+def get_capacity_filter_options(db: Session) -> dict:
+    """Distinct values (with counts) for each Capacity Impact dropdown."""
+
+    def facet(expr):
+        rows = (
+            db.query(expr.label("k"), func.count(MainDB.DB_ID).label("n"))
+            .group_by("k")
+            .all()
+        )
+        return _sorted_counts(rows)
+
+    return {
+        "entry_types": facet(_entry_orig_expr()),
+        "app_types": facet(_app_key_expr()),
+        "classifications": facet(_class_key_expr()),
+        "statuses": facet(_status_key_expr()),
+        "processing_types": facet(_proc_key_expr()),
+    }
