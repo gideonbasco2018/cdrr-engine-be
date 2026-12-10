@@ -170,138 +170,72 @@ TB_GEN_NAME_PATTERNS = [
     "%Linezolid%",
 ]
 
+# HIV medicines are matched by ingredient name (single and combination products)
+HIV_INGREDIENTS = [
+    "abacavir",
+    "atazanavir",
+    "bictegravir",
+    "cabotegravir",
+    "cobicistat",
+    "darunavir",
+    "didanosine",
+    "dolutegravir",
+    "doravirine",
+    "efavirenz",
+    "elvitegravir",
+    "emtricitabine",
+    "enfuvirtide",
+    "etravirine",
+    "fosamprenavir",
+    "fostemsavir",
+    "ibalizumab",
+    "indinavir",
+    "islatravir",
+    "lamivudine",
+    "lenacapavir",
+    "lopinavir",
+    "maraviroc",
+    "nelfinavir",
+    "nevirapine",
+    "raltegravir",
+    "rilpivirine",
+    "ritonavir",
+    "saquinavir",
+    "stavudine",
+    "tenofovir",
+    "tipranavir",
+    "zalcitabine",
+    "zidovudine",
+]
 
-def get_cancer_meds_breakdown(db: Session):
-    type_expr = func.trim(MainDB.DB_PROD_PHARMA_CAT)
-    total_pending = func.count().label("total_pending")
-    type_total = func.sum(func.count()).over(partition_by=type_expr).label("type_total")
+# Ritonavir is also part of COVID-19 and hepatitis C combinations
+HIV_EXCLUDED_INGREDIENTS = [
+    "nirmatrelvir",
+    "paritaprevir",
+]
 
-    return (
-        db.query(
-            type_expr.label("type"),
-            MainDB.DB_PROD_GEN_NAME.label("generic_name"),
-            total_pending,
-            type_total,
-        )
-        .filter(
-            MainDB.DB_APP_STATUS == "IN PROGRESS",
-            func.lower(type_expr).in_(CANCER_CATEGORIES),
-        )
-        .group_by(type_expr, MainDB.DB_PROD_GEN_NAME)
-        .order_by(type_total.desc(), type_expr, total_pending.desc())
-        .all()
+
+def _entry_type_conditions(entry_types: Optional[List[str]]):
+    """A NULL or blank entry type counts as ORIGINAL. No selection means all."""
+    wanted = [e.strip().upper() for e in (entry_types or []) if e and e.strip()]
+    if not wanted:
+        return []
+    entry_type = func.upper(
+        func.coalesce(func.nullif(func.trim(MainDB.DB_ENTRY_TYPE), ""), "ORIGINAL")
     )
+    return [entry_type.in_(wanted)]
 
 
-def get_rare_disease_breakdown(db: Session):
-    cat_expr = func.lower(func.trim(MainDB.DB_PROD_PHARMA_CAT))
-    gen_expr = func.lower(func.trim(MainDB.DB_PROD_GEN_NAME))
-
-    type_expr = case(
-        (
-            cat_expr.in_(["immunosuppressant", "immunosuppressants"]),
-            "Immunosuppressant",
-        ),
-        (
-            cat_expr.in_(["antihaemorrhagic", "antihaemorrhagics"]),
-            "Antihaemorrhagic",
-        ),
-        else_=func.trim(MainDB.DB_PROD_PHARMA_CAT),
-    )
-    total_pending = func.count().label("total_pending")
-    type_total = func.sum(func.count()).over(partition_by=type_expr).label("type_total")
-
-    return (
-        db.query(
-            type_expr.label("type"),
-            MainDB.DB_PROD_GEN_NAME.label("generic_name"),
-            total_pending,
-            type_total,
-        )
-        .filter(
-            MainDB.DB_APP_STATUS == "IN PROGRESS",
-            (
-                cat_expr.in_(RARE_DISEASE_CATEGORIES)
-                | gen_expr.in_(RARE_DISEASE_GENERIC_NAMES)
-            ),
-        )
-        .group_by(type_expr, MainDB.DB_PROD_GEN_NAME)
-        .order_by(type_total.desc(), type_expr, total_pending.desc())
-        .all()
-    )
+def _hiv_conditions():
+    gen = func.lower(MainDB.DB_PROD_GEN_NAME)
+    return [
+        MainDB.DB_APP_STATUS == "IN PROGRESS",
+        or_(*[gen.like(f"%{name}%") for name in HIV_INGREDIENTS]),
+        not_(or_(*[gen.like(f"%{name}%") for name in HIV_EXCLUDED_INGREDIENTS])),
+    ]
 
 
-def get_flu_vaccine_breakdown(db: Session):
-    total_count = func.count().label("total_count")
-
-    return (
-        db.query(
-            MainDB.DB_PROD_GEN_NAME.label("generic_name"),
-            MainDB.DB_PROD_PHARMA_CAT.label("pharma_category"),
-            total_count,
-        )
-        .filter(
-            (MainDB.DB_PROD_GEN_NAME.like("%influenza%"))
-            | (MainDB.DB_PROD_GEN_NAME.like("%influenzae%")),
-            func.lower(func.trim(MainDB.DB_APP_STATUS)) == "in progress",
-        )
-        .group_by(MainDB.DB_PROD_GEN_NAME, MainDB.DB_PROD_PHARMA_CAT)
-        .order_by(total_count.desc(), MainDB.DB_PROD_GEN_NAME)
-        .all()
-    )
-
-
-def get_pneumococcal_breakdown(db: Session):
-    total_count = func.count().label("total_count")
-
-    return (
-        db.query(
-            MainDB.DB_PROD_PHARMA_CAT.label("pharma_category"),
-            MainDB.DB_PROD_GEN_NAME.label("generic_name"),
-            total_count,
-        )
-        .filter(
-            MainDB.DB_PROD_GEN_NAME.like("%Pneumococcal%"),
-            func.lower(func.trim(MainDB.DB_APP_STATUS)) == "in progress",
-        )
-        .group_by(MainDB.DB_PROD_GEN_NAME, MainDB.DB_PROD_PHARMA_CAT)
-        .order_by(total_count.desc(), MainDB.DB_PROD_GEN_NAME)
-        .all()
-    )
-
-
-def get_tb_meds_breakdown(db: Session):
-    total_count = func.count().label("total_count")
-
-    cat_conditions = [MainDB.DB_PROD_PHARMA_CAT.like(p) for p in TB_PHARMA_CAT_PATTERNS]
-    gen_conditions = [MainDB.DB_PROD_GEN_NAME.like(p) for p in TB_GEN_NAME_PATTERNS]
-
-    return (
-        db.query(
-            MainDB.DB_PROD_PHARMA_CAT.label("pharma_category"),
-            MainDB.DB_PROD_GEN_NAME.label("generic_name"),
-            total_count,
-        )
-        .filter(
-            or_(*cat_conditions, *gen_conditions),
-            MainDB.DB_APP_STATUS == "IN PROGRESS",
-        )
-        .group_by(MainDB.DB_PROD_GEN_NAME, MainDB.DB_PROD_PHARMA_CAT)
-        .order_by(total_count.desc(), MainDB.DB_PROD_GEN_NAME)
-        .all()
-    )
-
-
-# ── Records drill-down (click the grand total in the UI) ─────────────
-# IMPORTANT: verify these three column names against app/models/main_db.py.
-# If one is wrong, the app fails at import time instead of silently.
-_COL_ID = MainDB.DB_ID
-_COL_DTN = MainDB.DB_DTN
-_COL_BRAND = MainDB.DB_PROD_BR_NAME
-
-
-def _program_conditions(program: str):
-    """Same filters as the breakdown functions above, so counts always match."""
+def _base_conditions(program: str):
     if program == "cancer":
         type_expr = func.trim(MainDB.DB_PROD_PHARMA_CAT)
         return [
@@ -340,20 +274,107 @@ def _program_conditions(program: str):
         return [
             or_(*cat_conditions, *gen_conditions),
             MainDB.DB_APP_STATUS == "IN PROGRESS",
-            # Mirrors the frontend rule: Dpp-4 inhibitors are diabetes meds, not TB meds
+            # DPP-4 inhibitors are diabetes medicines, not TB medicines
             or_(cat.is_(None), not_(func.lower(cat).like("%(dpp-4)%inhibitor%"))),
         ]
+
+    if program == "hiv-meds":
+        return _hiv_conditions()
 
     raise ValueError(f"Unknown priority meds program: {program}")
 
 
-def get_priority_med_generic_names(db: Session, program: str):
+def _program_conditions(program: str, entry_types: Optional[List[str]] = None):
+    """Shared by the breakdowns and the drill-down, so counts always match."""
+    return _base_conditions(program) + _entry_type_conditions(entry_types)
+
+
+def _type_breakdown(db: Session, program: str, type_expr, entry_types):
+    total_pending = func.count().label("total_pending")
+    type_total = func.sum(func.count()).over(partition_by=type_expr).label("type_total")
+
+    return (
+        db.query(
+            type_expr.label("type"),
+            MainDB.DB_PROD_GEN_NAME.label("generic_name"),
+            total_pending,
+            type_total,
+        )
+        .filter(*_program_conditions(program, entry_types))
+        .group_by(type_expr, MainDB.DB_PROD_GEN_NAME)
+        .order_by(type_total.desc(), type_expr, total_pending.desc())
+        .all()
+    )
+
+
+def _count_breakdown(db: Session, program: str, category, entry_types):
+    total_count = func.count().label("total_count")
+
+    return (
+        db.query(
+            category.label("pharma_category"),
+            MainDB.DB_PROD_GEN_NAME.label("generic_name"),
+            total_count,
+        )
+        .filter(*_program_conditions(program, entry_types))
+        .group_by(MainDB.DB_PROD_GEN_NAME, category)
+        .order_by(total_count.desc(), MainDB.DB_PROD_GEN_NAME)
+        .all()
+    )
+
+
+def get_cancer_meds_breakdown(db: Session, entry_types=None):
+    type_expr = func.trim(MainDB.DB_PROD_PHARMA_CAT)
+    return _type_breakdown(db, "cancer", type_expr, entry_types)
+
+
+def get_rare_disease_breakdown(db: Session, entry_types=None):
+    cat_expr = func.lower(func.trim(MainDB.DB_PROD_PHARMA_CAT))
+    type_expr = case(
+        (
+            cat_expr.in_(["immunosuppressant", "immunosuppressants"]),
+            "Immunosuppressant",
+        ),
+        (
+            cat_expr.in_(["antihaemorrhagic", "antihaemorrhagics"]),
+            "Antihaemorrhagic",
+        ),
+        else_=func.trim(MainDB.DB_PROD_PHARMA_CAT),
+    )
+    return _type_breakdown(db, "rare-disease", type_expr, entry_types)
+
+
+def get_flu_vaccine_breakdown(db: Session, entry_types=None):
+    return _count_breakdown(db, "flu-vaccines", MainDB.DB_PROD_PHARMA_CAT, entry_types)
+
+
+def get_pneumococcal_breakdown(db: Session, entry_types=None):
+    return _count_breakdown(db, "pneumococcal", MainDB.DB_PROD_PHARMA_CAT, entry_types)
+
+
+def get_tb_meds_breakdown(db: Session, entry_types=None):
+    return _count_breakdown(db, "tb-meds", MainDB.DB_PROD_PHARMA_CAT, entry_types)
+
+
+def get_hiv_meds_breakdown(db: Session, entry_types=None):
+    category = func.coalesce(
+        func.nullif(func.trim(MainDB.DB_PROD_PHARMA_CAT), ""), "Unspecified"
+    )
+    return _count_breakdown(db, "hiv-meds", category, entry_types)
+
+
+_COL_ID = MainDB.DB_ID
+_COL_DTN = MainDB.DB_DTN
+_COL_BRAND = MainDB.DB_PROD_BR_NAME
+
+
+def get_priority_med_generic_names(db: Session, program: str, entry_types=None):
     """Distinct generic names (with counts) behind a program's grand total."""
     gen = func.trim(MainDB.DB_PROD_GEN_NAME)
     return (
         db.query(gen.label("name"), func.count().label("count"))
         .filter(
-            *_program_conditions(program),
+            *_program_conditions(program, entry_types),
             MainDB.DB_PROD_GEN_NAME.isnot(None),
             gen != "",
         )
@@ -368,6 +389,7 @@ def get_priority_med_records(
     program: str,
     search: Optional[str] = None,
     generic_names: Optional[List[str]] = None,
+    entry_types: Optional[List[str]] = None,
     page: int = 1,
     page_size: int = 50,
 ):
@@ -376,9 +398,8 @@ def get_priority_med_records(
         _COL_DTN.label("dtn"),
         MainDB.DB_PROD_GEN_NAME.label("generic_name"),
         _COL_BRAND.label("brand_name"),
-    ).filter(*_program_conditions(program))
+    ).filter(*_program_conditions(program, entry_types))
 
-    # Multi-select generic name filter (exact match on the trimmed value)
     if generic_names:
         query = query.filter(func.trim(MainDB.DB_PROD_GEN_NAME).in_(generic_names))
 

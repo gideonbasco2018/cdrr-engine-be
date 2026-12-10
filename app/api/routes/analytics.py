@@ -58,10 +58,17 @@ def get_summary(
     year: str = Query("All"),
     month: str = Query("All"),
     prescription: str = Query("All"),
+    entry_types: str = Query(
+        None, description="Pipe-separated entry types; __NONE__ = blank"
+    ),
     db: Session = Depends(get_db),
 ):
     return crud_analytics.get_analytics_summary(
-        db, year=year, month=month, prescription=prescription
+        db,
+        year=year,
+        month=month,
+        prescription=prescription,
+        entry_types=entry_types,
     )
 
 
@@ -127,6 +134,9 @@ def get_trend_received_released(
     month: str = Query("All"),
     prescription: str = Query("All"),
     group_by: str = Query("auto", description="auto|month|year"),
+    entry_types: str = Query(
+        None, description="Pipe-separated entry types; __NONE__ = blank"
+    ),
     db: Session = Depends(get_db),
 ):
     return crud_analytics.get_analytics_received_released_trend(
@@ -135,6 +145,7 @@ def get_trend_received_released(
         month=month,
         prescription=prescription,
         group_by=group_by,
+        entry_types=entry_types,
     )
 
 
@@ -327,10 +338,20 @@ def get_by_classification_trend(
 @router.get("/year-summary", response_model=AnalyticsYearSummaryResponse)
 def get_year_summary(
     basis: str = Query("released", description="released|received"),
+    entry_types: str = Query(
+        None, description="Pipe-separated entry types; __NONE__ = blank"
+    ),
     db: Session = Depends(get_db),
 ):
-    data = crud_analytics.get_analytics_year_summary(db, basis=basis)
+    data = crud_analytics.get_analytics_year_summary(
+        db, basis=basis, entry_types=entry_types
+    )
     return {"data": data}
+
+
+@router.get("/entry-types")
+def get_entry_types(db: Session = Depends(get_db)):
+    return {"data": crud_analytics.get_analytics_entry_type_options(db)}
 
 
 @router.get("/year-summary/records")
@@ -1246,3 +1267,43 @@ def get_current_users_route(
     if len(db_ids) > 500:
         raise HTTPException(status_code=400, detail="Too many ids (max 500)")
     return {"data": crud_current_users.get_current_users(db, db_ids)}
+
+
+@router.get("/year-summary/release-timeline")
+def get_year_release_timeline(
+    year: int = Query(..., ge=2000, le=2100),
+    group_by: str = Query("year", description="year|month"),
+    bucket_year: int = Query(None, ge=2000, le=2100),
+    entry_types: str = Query(None, description="Pipe-separated entry types"),
+    app_types: str = Query(None, description="Pipe-separated application types"),
+    doc_type: str = Query(None, description="Normalized doc type, or __NONE__"),
+    db: Session = Depends(get_db),
+):
+    return crud_analytics.get_analytics_release_timeline(
+        db,
+        year=year,
+        group_by=group_by,
+        bucket_year=bucket_year,
+        entry_types=entry_types,
+        app_types=app_types,
+        doc_type=doc_type,
+    )
+
+
+@router.get("/year-summary/release-origin")
+def get_year_release_origin(
+    year: int = Query(..., ge=2000, le=2100),
+    view: str = Query("received_year", description="received_year|released_month"),
+    entry_types: str = Query(None, description="Pipe-separated entry types"),
+    app_types: str = Query(None, description="Pipe-separated application types"),
+    doc_type: str = Query(None, description="Normalized doc type, or __NONE__"),
+    db: Session = Depends(get_db),
+):
+    return crud_analytics.get_analytics_release_origin(
+        db,
+        year=year,
+        view=view,
+        entry_types=entry_types,
+        app_types=app_types,
+        doc_type=doc_type,
+    )

@@ -20,10 +20,13 @@ MONTH_ABBR = {
 }
 
 
-def _base_query(db, year="All", month="All", prescription="All"):
+def _base_query(db, year="All", month="All", prescription="All", entry_types=None):
     q = db.query(MainDB)
     if prescription != "All":
         q = q.filter(MainDB.DB_PROD_CLASS_PRESCRIP == prescription)
+    entry_list = _entry_keys(entry_types)
+    if entry_list:
+        q = q.filter(_entry_key_expr().in_(entry_list))
     if year != "All":
         q = q.filter(
             func.year(
@@ -180,10 +183,11 @@ def get_analytics_summary(
     year: str = "All",
     month: str = "All",
     prescription: str = "All",
+    entry_types: str = None,
 ) -> dict:
     cpr_expired_expr, cpr_not_expired_expr = _cpr_expiry_cases()
     row = (
-        _base_query(db, year, month, prescription)
+        _base_query(db, year, month, prescription, entry_types)
         .with_entities(
             func.count(MainDB.DB_ID).label("total"),
             _cpr_case().label("cpr"),
@@ -309,6 +313,7 @@ def get_analytics_received_released_trend(
     month: str = "All",
     prescription: str = "All",
     group_by: str = "auto",  # auto | month | year
+    entry_types: str = None,  # pipe-separated; __NONE__ = blank; empty = all
 ) -> dict:
     """
     Received : valid DB_DATE_RECEIVED_CENT, bucketed by that date.
@@ -343,6 +348,9 @@ def get_analytics_received_released_trend(
             q = q.filter(func.year(d).in_(years))
         if len(years) == 1 and month != "All":
             q = q.filter(func.month(d) == int(month))
+        entry_list = _entry_keys(entry_types)
+        if entry_list:
+            q = q.filter(_entry_key_expr().in_(entry_list))
         return q
 
     def bucket(d):
@@ -1061,12 +1069,13 @@ def get_analytics_classification_trend(
 
 
 # ── 5. Year-by-Year Summary ───────────────────────────────────
-def get_analytics_year_summary(db: Session, basis: str = "released") -> list:
+def get_analytics_year_summary(
+    db: Session, basis: str = "released", entry_types: str = None
+) -> list:
     """
-    basis="released" (default): Released is counted by the year it was released.
-    basis="received": Released is counted by the year it was RECEIVED, i.e.
-                      out of the applications received in year X, how many
-                      have been released (regardless of release year).
+    basis="released": Released is counted by the year it was released.
+    basis="received": Released is counted by the year it was RECEIVED.
+    entry_types: pipe-separated entry types ("__NONE__" = blank); empty = all.
     """
     basis = "received" if basis == "received" else "released"
 
@@ -1075,7 +1084,9 @@ def get_analytics_year_summary(db: Session, basis: str = "released") -> list:
     rec_date = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
     rec_year = func.year(rec_date)
 
-    # Released side: which year do released records get grouped under?
+    entry_list = _entry_keys(entry_types)
+    ent = [_entry_key_expr().in_(entry_list)] if entry_list else []
+
     group_year = rec_year if basis == "received" else rel_year
 
     released_filters = [
@@ -1088,7 +1099,6 @@ def get_analytics_year_summary(db: Session, basis: str = "released") -> list:
         rel_year <= 2100,
     ]
     if basis == "received":
-        # must also have a valid received date to be grouped by it
         released_filters += [
             MainDB.DB_DATE_RECEIVED_CENT.isnot(None),
             MainDB.DB_DATE_RECEIVED_CENT != "",
@@ -1107,12 +1117,11 @@ def get_analytics_year_summary(db: Session, basis: str = "released") -> list:
             _on_process_case().label("on_process"),
             _completed_case().label("completed"),
         )
-        .filter(*released_filters)
+        .filter(*released_filters, *ent)
         .group_by("yr")
         .all()
     )
 
-    # Received side: grouped by the year received by the center
     received_rows = (
         db.query(
             rec_year.label("yr"),
@@ -1126,12 +1135,12 @@ def get_analytics_year_summary(db: Session, basis: str = "released") -> list:
             rec_date.isnot(None),
             rec_year >= 2000,
             rec_year <= 2100,
+            *ent,
         )
         .group_by("yr")
         .all()
     )
 
-    # Completed records whose dates can't be placed in a year
     date_valid = case((and_(*released_filters[1:]), 1), else_=0)
     nd = (
         db.query(
@@ -1141,7 +1150,7 @@ def get_analytics_year_summary(db: Session, basis: str = "released") -> list:
             _on_process_case().label("on_process"),
             _completed_case().label("completed"),
         )
-        .filter(_is_completed(), date_valid == 0)
+        .filter(_is_completed(), date_valid == 0, *ent)
         .one()
     )
     rec_ok = case(
@@ -1158,8 +1167,12 @@ def get_analytics_year_summary(db: Session, basis: str = "released") -> list:
         ),
         else_=0,
     )
-    nd_received = db.query(func.count(MainDB.DB_ID)).filter(rec_ok == 0).scalar() or 0
-    nd_in_progress = db.query(_in_progress_case()).filter(rec_ok == 0).scalar() or 0
+    nd_received = (
+        db.query(func.count(MainDB.DB_ID)).filter(rec_ok == 0, *ent).scalar() or 0
+    )
+    nd_in_progress = (
+        db.query(_in_progress_case()).filter(rec_ok == 0, *ent).scalar() or 0
+    )
 
     released_map = {str(r.yr): r for r in released_rows}
     received_map = {str(r.yr): int(r.received or 0) for r in received_rows}
@@ -1175,7 +1188,7 @@ def get_analytics_year_summary(db: Session, basis: str = "released") -> list:
                 "year": yr,
                 "received": received_map.get(yr, 0),
                 "in_progress": in_progress_map.get(yr, 0),
-                "total": total,  # total released
+                "total": total,
                 "cpr": cpr,
                 "lod": int(r.lod or 0) if r else 0,
                 "on_process": int(r.on_process or 0) if r else 0,
@@ -1199,6 +1212,17 @@ def get_analytics_year_summary(db: Session, basis: str = "released") -> list:
             }
         )
     return result
+
+
+def get_analytics_entry_type_options(db: Session) -> list:
+    """All entry types with counts (blank -> __NONE__), most used first."""
+    key = _entry_key_expr()
+    rows = (
+        db.query(key.label("k"), func.count(MainDB.DB_ID).label("n"))
+        .group_by("k")
+        .all()
+    )
+    return _sorted_counts(rows)
 
 
 def _doc_key_expr():
@@ -2510,4 +2534,162 @@ def get_capacity_filter_options(db: Session) -> dict:
         "classifications": facet(_class_key_expr()),
         "statuses": facet(_status_key_expr()),
         "processing_types": facet(_proc_key_expr()),
+    }
+
+
+# ── 5e. Release timeline of the applications received in one year ──
+def get_analytics_release_timeline(
+    db: Session,
+    year: int,
+    group_by: str = "year",  # year | month
+    bucket_year: int = None,  # needed for month
+    entry_types: str = None,
+    app_types: str = None,
+    doc_type: str = None,
+) -> dict:
+    """
+    Of the applications RECEIVED in `year`, when were they released?
+    Released = COMPLETED with a valid Date Released (same rule as the line chart).
+    """
+    rec = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
+    rel = func.str_to_date(func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d")
+    rec_valid = _valid_date_cond(MainDB.DB_DATE_RECEIVED_CENT)
+    rel_valid = _valid_date_cond(MainDB.DB_DATE_RELEASED)
+    released_ok = and_(_is_completed(), rel_valid)
+
+    entry_list = _entry_keys(entry_types)
+    app_list = _entry_keys(app_types)
+    entry_key = _entry_key_expr()
+    app_key = _app_key_expr()
+    doc_key = _doc_key_expr()
+
+    def scoped(q):
+        q = q.filter(rec_valid, func.year(rec) == int(year))
+        if entry_list:
+            q = q.filter(entry_key.in_(entry_list))
+        if app_list:
+            q = q.filter(app_key.in_(app_list))
+        if doc_type:
+            q = q.filter(doc_key == doc_type)
+        return q
+
+    b = scoped(
+        db.query(
+            func.count(MainDB.DB_ID).label("received"),
+            func.sum(case((released_ok, 1), else_=0)).label("released"),
+            func.sum(case((_is_in_progress(), 1), else_=0)).label("in_progress"),
+        )
+    ).one()
+    received = int(b.received or 0)
+    released = int(b.released or 0)
+    in_progress = int(b.in_progress or 0)
+
+    by_month = group_by == "month" and bucket_year is not None
+    expr = func.month(rel) if by_month else func.year(rel)
+    q = scoped(db.query(expr.label("k"), func.count(MainDB.DB_ID).label("n"))).filter(
+        released_ok
+    )
+    if by_month:
+        q = q.filter(func.year(rel) == int(bucket_year))
+    counts = {int(r.k): int(r.n or 0) for r in q.group_by("k").all() if r.k is not None}
+
+    if by_month:
+        data = [
+            {"key": m, "label": MONTH_ABBR[m], "count": counts.get(m, 0)}
+            for m in range(1, 13)
+        ]
+    else:
+        data = [{"key": y, "label": str(y), "count": counts[y]} for y in sorted(counts)]
+
+    return {
+        "group_by": "month" if by_month else "year",
+        "year": int(year),
+        "received": received,
+        "released": released,
+        "in_progress": in_progress,
+        "other": max(received - released - in_progress, 0),
+        "data": data,
+    }
+
+
+# ── 5f. Origin / monthly breakdown of the applications released in one year ──
+def get_analytics_release_origin(
+    db: Session,
+    year: int,
+    view: str = "received_year",  # received_year | released_month
+    entry_types: str = None,
+    app_types: str = None,
+    doc_type: str = None,
+) -> dict:
+    """
+    Applications RELEASED in `year` (COMPLETED + valid Date Released).
+    view="received_year": grouped by the year they were received.
+    view="released_month": grouped by the month they were released.
+    """
+    rec = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
+    rel = func.str_to_date(func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d")
+    rec_valid = _valid_date_cond(MainDB.DB_DATE_RECEIVED_CENT)
+    rel_valid = _valid_date_cond(MainDB.DB_DATE_RELEASED)
+
+    entry_list = _entry_keys(entry_types)
+    app_list = _entry_keys(app_types)
+    entry_key = _entry_key_expr()
+    app_key = _app_key_expr()
+    doc_key = _doc_key_expr()
+
+    def scoped(q):
+        q = q.filter(_is_completed(), rel_valid, func.year(rel) == int(year))
+        if entry_list:
+            q = q.filter(entry_key.in_(entry_list))
+        if app_list:
+            q = q.filter(app_key.in_(app_list))
+        if doc_type:
+            q = q.filter(doc_key == doc_type)
+        return q
+
+    b = scoped(
+        db.query(
+            func.count(MainDB.DB_ID).label("released"),
+            func.sum(
+                case((and_(rec_valid, func.year(rec) == int(year)), 1), else_=0)
+            ).label("same_year"),
+            func.sum(
+                case((and_(rec_valid, func.year(rec) < int(year)), 1), else_=0)
+            ).label("carried"),
+            func.sum(case((rec_valid, 0), else_=1)).label("no_received"),
+        )
+    ).one()
+
+    released = int(b.released or 0)
+    same_year = int(b.same_year or 0)
+    carried = int(b.carried or 0)
+    no_received = int(b.no_received or 0)
+
+    if view == "released_month":
+        expr = func.month(rel)
+        q = scoped(db.query(expr.label("k"), func.count(MainDB.DB_ID).label("n")))
+        counts = {
+            int(r.k): int(r.n or 0) for r in q.group_by("k").all() if r.k is not None
+        }
+        data = [
+            {"key": m, "label": MONTH_ABBR[m], "count": counts.get(m, 0)}
+            for m in range(1, 13)
+        ]
+    else:
+        q = scoped(
+            db.query(func.year(rec).label("k"), func.count(MainDB.DB_ID).label("n"))
+        ).filter(rec_valid)
+        counts = {
+            int(r.k): int(r.n or 0) for r in q.group_by("k").all() if r.k is not None
+        }
+        data = [{"key": y, "label": str(y), "count": counts[y]} for y in sorted(counts)]
+
+    return {
+        "year": int(year),
+        "view": "released_month" if view == "released_month" else "received_year",
+        "released": released,
+        "same_year": same_year,
+        "carried": carried,
+        "no_received": no_received,
+        "data": data,
     }
