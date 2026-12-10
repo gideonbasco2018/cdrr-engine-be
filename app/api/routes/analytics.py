@@ -427,6 +427,15 @@ def get_in_progress_daily_reduction(
     )
 
 
+@router.get("/in-progress-as-of/day")
+def get_in_progress_day_summary(
+    year: int = Query(..., ge=2000, le=2100),
+    day: date = Query(..., description="The day to break down"),
+    db: Session = Depends(get_db),
+):
+    return crud_analytics.get_analytics_in_progress_day_summary(db, year=year, day=day)
+
+
 @router.get("/data-quality")
 def get_data_quality(db: Session = Depends(get_db)):
     return {"data": crud_analytics.get_analytics_data_quality(db)}
