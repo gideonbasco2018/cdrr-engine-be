@@ -1,6 +1,5 @@
 # app/api/routes/priority_meds.py
 
-
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 from typing import List, Literal, Optional
@@ -24,98 +23,8 @@ router = APIRouter(
     tags=["Priority Meds Monitoring"],
 )
 
-
-# ══════════════════════════════════════════════════════════════════════
-#  GET /monitoring/priority-meds/cancer
-# ══════════════════════════════════════════════════════════════════════
-@router.get(
-    "/cancer",
-    response_model=PharmaCategoryBreakdownResponse,
-    summary="Cancer meds breakdown (in-progress applications)",
-)
-def cancer_meds_breakdown(
-    current_user: User = Depends(get_current_active_user),
-    db: Session = Depends(get_db),
-):
-    items = crud.get_cancer_meds_breakdown(db)
-    grand_total = sum(item.total_pending for item in items)
-    return PharmaCategoryBreakdownResponse(items=items, grand_total=grand_total)
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  GET /monitoring/priority-meds/rare-disease
-# ══════════════════════════════════════════════════════════════════════
-@router.get(
-    "/rare-disease",
-    response_model=PharmaCategoryBreakdownResponse,
-    summary="Rare disease meds breakdown (in-progress applications)",
-)
-def rare_disease_breakdown(
-    current_user: User = Depends(get_current_active_user),
-    db: Session = Depends(get_db),
-):
-    items = crud.get_rare_disease_breakdown(db)
-    grand_total = sum(item.total_pending for item in items)
-    return PharmaCategoryBreakdownResponse(items=items, grand_total=grand_total)
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  GET /monitoring/priority-meds/flu-vaccines
-# ══════════════════════════════════════════════════════════════════════
-@router.get(
-    "/flu-vaccines",
-    response_model=VaccineBreakdownResponse,
-    summary="Flu vaccine breakdown (in-progress applications)",
-)
-def flu_vaccine_breakdown(
-    current_user: User = Depends(get_current_active_user),
-    db: Session = Depends(get_db),
-):
-    items = crud.get_flu_vaccine_breakdown(db)
-    grand_total = sum(item.total_count for item in items)
-    return VaccineBreakdownResponse(items=items, grand_total=grand_total)
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  GET /monitoring/priority-meds/pneumococcal
-# ══════════════════════════════════════════════════════════════════════
-@router.get(
-    "/pneumococcal",
-    response_model=VaccineBreakdownResponse,
-    summary="Pneumococcal vaccine breakdown (in-progress applications)",
-)
-def pneumococcal_breakdown(
-    current_user: User = Depends(get_current_active_user),
-    db: Session = Depends(get_db),
-):
-    items = crud.get_pneumococcal_breakdown(db)
-    grand_total = sum(item.total_count for item in items)
-    return VaccineBreakdownResponse(items=items, grand_total=grand_total)
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  GET /monitoring/priority-meds/tb-meds
-# ══════════════════════════════════════════════════════════════════════
-@router.get(
-    "/tb-meds",
-    response_model=VaccineBreakdownResponse,
-    summary="TB meds breakdown (in-progress applications)",
-)
-def tb_meds_breakdown(
-    current_user: User = Depends(get_current_active_user),
-    db: Session = Depends(get_db),
-):
-    items = crud.get_tb_meds_breakdown(db)
-    grand_total = sum(item.total_count for item in items)
-    return VaccineBreakdownResponse(items=items, grand_total=grand_total)
-
-
-# ══════════════════════════════════════════════════════════════════════
-#  GET /monitoring/priority-meds/records
-#  In-progress applications behind the grand total of a program
-# ══════════════════════════════════════════════════════════════════════
 PriorityProgram = Literal[
-    "cancer", "rare-disease", "flu-vaccines", "pneumococcal", "tb-meds"
+    "cancer", "rare-disease", "flu-vaccines", "pneumococcal", "tb-meds", "hiv-meds"
 ]
 
 
@@ -123,39 +32,91 @@ def _as_str(value):
     return None if value is None else str(value)
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  GET /monitoring/priority-meds/records/generic-names
-#  Options for the generic name multi-select
-# ══════════════════════════════════════════════════════════════════════
-@router.get(
-    "/records/generic-names",
-    response_model=PriorityMedGenericNamesResponse,
-    summary="Distinct generic names of a priority meds program",
-)
-def priority_med_generic_names(
-    program: PriorityProgram = Query(...),
+def _type_response(items):
+    grand_total = sum(item.total_pending for item in items)
+    return PharmaCategoryBreakdownResponse(items=items, grand_total=grand_total)
+
+
+def _count_response(items):
+    grand_total = sum(item.total_count for item in items)
+    return VaccineBreakdownResponse(items=items, grand_total=grand_total)
+
+
+@router.get("/cancer", response_model=PharmaCategoryBreakdownResponse)
+def cancer_meds_breakdown(
+    entry_types: Optional[List[str]] = Query(None),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
-    rows = crud.get_priority_med_generic_names(db, program=program)
+    return _type_response(crud.get_cancer_meds_breakdown(db, entry_types))
+
+
+@router.get("/rare-disease", response_model=PharmaCategoryBreakdownResponse)
+def rare_disease_breakdown(
+    entry_types: Optional[List[str]] = Query(None),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    return _type_response(crud.get_rare_disease_breakdown(db, entry_types))
+
+
+@router.get("/flu-vaccines", response_model=VaccineBreakdownResponse)
+def flu_vaccine_breakdown(
+    entry_types: Optional[List[str]] = Query(None),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    return _count_response(crud.get_flu_vaccine_breakdown(db, entry_types))
+
+
+@router.get("/pneumococcal", response_model=VaccineBreakdownResponse)
+def pneumococcal_breakdown(
+    entry_types: Optional[List[str]] = Query(None),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    return _count_response(crud.get_pneumococcal_breakdown(db, entry_types))
+
+
+@router.get("/tb-meds", response_model=VaccineBreakdownResponse)
+def tb_meds_breakdown(
+    entry_types: Optional[List[str]] = Query(None),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    return _count_response(crud.get_tb_meds_breakdown(db, entry_types))
+
+
+@router.get("/hiv-meds", response_model=VaccineBreakdownResponse)
+def hiv_meds_breakdown(
+    entry_types: Optional[List[str]] = Query(None),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    return _count_response(crud.get_hiv_meds_breakdown(db, entry_types))
+
+
+@router.get("/records/generic-names", response_model=PriorityMedGenericNamesResponse)
+def priority_med_generic_names(
+    program: PriorityProgram = Query(...),
+    entry_types: Optional[List[str]] = Query(None),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    rows = crud.get_priority_med_generic_names(
+        db, program=program, entry_types=entry_types
+    )
     return PriorityMedGenericNamesResponse(
         data=[PriorityMedGenericName(name=r.name, count=r.count) for r in rows]
     )
 
 
-# ══════════════════════════════════════════════════════════════════════
-#  GET /monitoring/priority-meds/records
-#  In-progress applications behind the grand total of a program
-# ══════════════════════════════════════════════════════════════════════
-@router.get(
-    "/records",
-    response_model=PriorityMedRecordsResponse,
-    summary="In-progress application records of a priority meds program",
-)
+@router.get("/records", response_model=PriorityMedRecordsResponse)
 def priority_med_records(
     program: PriorityProgram = Query(...),
     search: Optional[str] = Query(None),
     generic_names: Optional[List[str]] = Query(None),
+    entry_types: Optional[List[str]] = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=500),
     current_user: User = Depends(get_current_active_user),
@@ -166,6 +127,7 @@ def priority_med_records(
         program=program,
         search=search,
         generic_names=generic_names,
+        entry_types=entry_types,
         page=page,
         page_size=page_size,
     )
