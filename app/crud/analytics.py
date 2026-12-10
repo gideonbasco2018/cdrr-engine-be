@@ -1746,15 +1746,16 @@ def get_analytics_in_progress_daily_reduction(
     date_b,
 ) -> dict:
     """
-    Net reduction of the In Progress backlog for each day in (date_a, date_b].
+    Daily movement of the In Progress backlog for each day in (date_a, date_b].
 
-    reduced(D) = pending(D - 1) - pending(D), using the same "pending on D"
-    rule as get_analytics_in_progress_as_of, so the sum of all days equals
-    (count as of date_a) - (count as of date_b).
-
-    Per day this works out to:
-      + applications received in `year` and released on D (received before D)
-      - applications received on D that are still pending after D
+    released: received in `year` before D, COMPLETED, released on D
+              (gross number that left the backlog on D)
+    entered : received in `year` on D and still pending after D
+              (gross number that joined the backlog on D)
+    reduced : released - entered
+              (equals pending(D - 1) - pending(D), the same rule used by
+              get_analytics_in_progress_as_of, so the sum of all days equals
+              the "Reduced" card)
     """
     rec = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
     rel = func.str_to_date(func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d")
@@ -1791,25 +1792,101 @@ def get_analytics_in_progress_daily_reduction(
         .all()
     )
 
-    reduced = {}
+    released = {}
     for r in released_rows:
-        if r.d is None:
-            continue
-        key = str(r.d)
-        reduced[key] = reduced.get(key, 0) + int(r.n or 0)
-    for r in arrived_rows:
-        if r.d is None:
-            continue
-        key = str(r.d)
-        reduced[key] = reduced.get(key, 0) - int(r.n or 0)
+        if r.d is not None:
+            released[str(r.d)] = int(r.n or 0)
 
-    data = [{"date": k, "reduced": v} for k, v in sorted(reduced.items()) if v != 0]
+    entered = {}
+    for r in arrived_rows:
+        if r.d is not None:
+            entered[str(r.d)] = int(r.n or 0)
+
+    data = []
+    for k in sorted(set(released) | set(entered)):
+        rel_n = released.get(k, 0)
+        ent_n = entered.get(k, 0)
+        data.append(
+            {
+                "date": k,
+                "released": rel_n,
+                "entered": ent_n,
+                "reduced": rel_n - ent_n,
+            }
+        )
+
     return {
         "year": int(year),
         "date_a": str(date_a),
         "date_b": str(date_b),
         "total": sum(x["reduced"] for x in data),
+        "total_released": sum(x["released"] for x in data),
+        "total_entered": sum(x["entered"] for x in data),
         "data": data,
+    }
+
+
+def get_analytics_in_progress_day_summary(
+    db: Session,
+    year: int,
+    day,
+) -> dict:
+    """
+    Breakdown by processing type of one day of the daily reduction.
+
+    released: received in `year` before `day`, COMPLETED, released on `day`
+              (these left the In Progress backlog on that day)
+    entered : received in `year` on `day` and still pending after `day`
+              (these joined the In Progress backlog on that day)
+
+    Uses the same rules as get_analytics_in_progress_daily_reduction, so
+    released.total - entered.total equals that day's net value.
+    """
+    rec = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
+    rel = func.str_to_date(func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d")
+    rec_valid = _valid_date_cond(MainDB.DB_DATE_RECEIVED_CENT)
+    rel_valid = _valid_date_cond(MainDB.DB_DATE_RELEASED)
+    year_scope = [rec_valid, func.year(rec) == int(year)]
+    proc_key = _proc_key_expr()
+
+    released_rows = (
+        db.query(proc_key.label("k"), func.count(MainDB.DB_ID).label("n"))
+        .filter(
+            *year_scope,
+            _is_completed(),
+            rel_valid,
+            rel == day,
+            rec < rel,
+        )
+        .group_by("k")
+        .all()
+    )
+
+    entered_rows = (
+        db.query(proc_key.label("k"), func.count(MainDB.DB_ID).label("n"))
+        .filter(
+            *year_scope,
+            rec == day,
+            or_(
+                _is_in_progress(),
+                and_(_is_completed(), rel_valid, rel > rec),
+            ),
+        )
+        .group_by("k")
+        .all()
+    )
+
+    released = _sorted_counts(released_rows)
+    entered = _sorted_counts(entered_rows)
+    released_total = sum(x["count"] for x in released)
+    entered_total = sum(x["count"] for x in entered)
+
+    return {
+        "year": int(year),
+        "date": str(day),
+        "released": {"total": released_total, "by_processing": released},
+        "entered": {"total": entered_total, "by_processing": entered},
+        "net": released_total - entered_total,
     }
 
 
