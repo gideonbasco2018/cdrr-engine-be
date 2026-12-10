@@ -760,14 +760,17 @@ OPEN_STATUSES = ("IN PROGRESS", "ON-PROCESS")
 
 def _closed_without_release_date():
     """
-    True for records that have no release date but whose status says they
-    are already closed (e.g. COMPLETED). A blank status or an open status
-    (IN PROGRESS / ON-PROCESS) is NOT treated as closed.
+    True for records that have no usable release date but whose status says
+    they are already closed (e.g. COMPLETED). "No usable date" includes
+    values that cannot be read as YYYY-MM-DD, so they are never counted as
+    pending. A blank status or an open status (IN PROGRESS / ON-PROCESS)
+    is NOT treated as closed.
     """
     no_release = or_(
         MainDB.DB_DATE_RELEASED.is_(None),
         MainDB.DB_DATE_RELEASED == "",
         MainDB.DB_DATE_RELEASED == "N/A",
+        func.str_to_date(MainDB.DB_DATE_RELEASED, "%Y-%m-%d").is_(None),
     )
     return and_(
         no_release,

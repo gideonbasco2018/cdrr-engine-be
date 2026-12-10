@@ -12,6 +12,7 @@ from app.crud.analytics import (
     _is_completed,
     _is_in_progress,
     _valid_date_cond,
+    capacity_filter_conds,
 )
 
 _YM = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
@@ -46,6 +47,11 @@ def get_hiring_impact_series(
     date_from: str,
     date_to: str,
     exclude_entry_types: str = None,
+    entry_types: str = None,
+    app_types: str = None,
+    classifications: str = None,
+    statuses: str = None,
+    processing_types: str = None,
 ) -> list:
     """
     Per month: received, released and backlog (in progress at month end).
@@ -57,16 +63,27 @@ def get_hiring_impact_series(
                that time, i.e. currently IN PROGRESS, or COMPLETED with a
                release month after the month being measured.
 
-    exclude_entry_types: optional "A|B" list of entry type keys to leave out.
+    Filters (all optional, pipe-separated 'A|B', '__NONE__' = blank):
+      exclude_entry_types : entry types to leave out (used by Backlog Projection)
+      entry_types / app_types / classifications / statuses / processing_types:
+          keep only the selected values. They are applied to EVERY query below,
+          so received, released and backlog always describe the same records.
 
     Limit: the status column only holds the CURRENT status, so the backlog
-    history is reconstructed from dates, not from real snapshots.
+    history is reconstructed from dates, not from real snapshots. Because of
+    that, the App Status filter works on the current status.
     """
     months = _month_range(date_from, date_to)
     if not months:
         return []
 
-    extra = _entry_conds(exclude_entry_types)
+    extra = _entry_conds(exclude_entry_types) + capacity_filter_conds(
+        entry_types=entry_types,
+        app_types=app_types,
+        classifications=classifications,
+        statuses=statuses,
+        processing_types=processing_types,
+    )
 
     rec = func.str_to_date(func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d")
     rel = func.str_to_date(func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d")
@@ -155,7 +172,9 @@ def get_backlog_projection_basis(
     )
     excluded = set(_entry_keys(exclude_entry_types))
     return {
-        "data": get_hiring_impact_series(db, date_from, date_to, exclude_entry_types),
+        "data": get_hiring_impact_series(
+            db, date_from, date_to, exclude_entry_types=exclude_entry_types
+        ),
         "in_progress": sum(
             t["in_progress"] for t in entry_types if t["key"] not in excluded
         ),
