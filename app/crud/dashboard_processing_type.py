@@ -2,7 +2,7 @@
 
 from sqlalchemy.orm import Session
 from sqlalchemy import func, extract, case, or_, Integer
-from typing import Optional
+from typing import Optional, List
 from datetime import date
 
 from app.models.application_logs import ApplicationLogs
@@ -10,6 +10,7 @@ from app.models.main_db import MainDB
 from app.crud.dashboard_filters import apply_counting_filters
 
 UNSPECIFIED = "Unspecified"
+DEFAULT_ENTRY_TYPE = "ORIGINAL"
 
 _MONTH_LABELS = [
     "",
@@ -36,8 +37,22 @@ def _type_col():
     )
 
 
-def _scoped_query(db: Session, user_id: int, processing_type: Optional[str] = None):
-    """Counted log rows of the user joined to MainDB, optionally for one processing type."""
+def _entry_col():
+    """Trimmed, upper-cased entry type. Blank or NULL is treated as ORIGINAL."""
+    return func.coalesce(
+        func.nullif(func.upper(func.trim(MainDB.DB_ENTRY_TYPE)), ""),
+        DEFAULT_ENTRY_TYPE,
+    )
+
+
+def _scoped_query(
+    db: Session,
+    user_id: int,
+    processing_type: Optional[str] = None,
+    entry_types: Optional[List[str]] = None,
+):
+    """Counted log rows of the user joined to MainDB, optionally narrowed
+    to one processing type and/or a set of entry types."""
     q = apply_counting_filters(
         db.query(ApplicationLogs).join(
             MainDB, ApplicationLogs.main_db_id == MainDB.DB_ID
@@ -55,11 +70,15 @@ def _scoped_query(db: Session, user_id: int, processing_type: Optional[str] = No
             )
         else:
             q = q.filter(func.upper(func.trim(MainDB.DB_PROCESSING_TYPE)) == wanted)
+    if entry_types:
+        wanted_entries = [t.strip().upper() for t in entry_types if t and t.strip()]
+        if wanted_entries:
+            q = q.filter(_entry_col().in_(wanted_entries))
     return q
 
 
 # ─────────────────────────────────────────────────────────
-# Summary (one row per processing type)
+# Summary (one row per processing type, with entry type breakdown)
 # ─────────────────────────────────────────────────────────
 def get_processing_type_summary(
     db: Session,
@@ -68,11 +87,12 @@ def get_processing_type_summary(
     date_to: Optional[date] = None,
 ) -> dict:
     """
-    Per processing type counts for the user:
+    Per processing type counts for the user, each with a per entry type breakdown:
     - received  = counted log rows by start_date (same as Total Received)
     - completed = COMPLETED log rows by accomplished_date (same as Completed)
     """
-    type_col = _type_col().label("ptype")
+    type_expr = _type_col().label("ptype")
+    entry_expr = _entry_col().label("etype")
 
     q_recv = _scoped_query(db, user_id)
     if date_from:
@@ -81,8 +101,10 @@ def get_processing_type_summary(
         q_recv = q_recv.filter(func.date(ApplicationLogs.start_date) <= date_to)
 
     recv_rows = (
-        q_recv.with_entities(type_col, func.count(ApplicationLogs.id).label("n"))
-        .group_by(type_col)
+        q_recv.with_entities(
+            type_expr, entry_expr, func.count(ApplicationLogs.id).label("n")
+        )
+        .group_by(type_expr, entry_expr)
         .all()
     )
 
@@ -98,29 +120,52 @@ def get_processing_type_summary(
         q_done = q_done.filter(func.date(ApplicationLogs.accomplished_date) <= date_to)
 
     done_rows = (
-        q_done.with_entities(type_col, func.count(ApplicationLogs.id).label("n"))
-        .group_by(type_col)
+        q_done.with_entities(
+            type_expr, entry_expr, func.count(ApplicationLogs.id).label("n")
+        )
+        .group_by(type_expr, entry_expr)
         .all()
     )
 
     merged = {}
-    for r in recv_rows:
-        merged.setdefault(r.ptype, {"received": 0, "completed": 0})["received"] = int(
-            r.n
-        )
-    for r in done_rows:
-        merged.setdefault(r.ptype, {"received": 0, "completed": 0})["completed"] = int(
-            r.n
-        )
 
-    rows = [
-        {
-            "processing_type": name,
-            "received": v["received"],
-            "completed": v["completed"],
-        }
-        for name, v in merged.items()
-    ]
+    def slot(ptype, etype):
+        row = merged.setdefault(
+            ptype, {"received": 0, "completed": 0, "entry_types": {}}
+        )
+        entry = row["entry_types"].setdefault(etype, {"received": 0, "completed": 0})
+        return row, entry
+
+    for r in recv_rows:
+        row, entry = slot(r.ptype, r.etype)
+        row["received"] += int(r.n)
+        entry["received"] += int(r.n)
+    for r in done_rows:
+        row, entry = slot(r.ptype, r.etype)
+        row["completed"] += int(r.n)
+        entry["completed"] += int(r.n)
+
+    rows = []
+    for name, v in merged.items():
+        entry_list = [
+            {
+                "entry_type": et,
+                "received": ev["received"],
+                "completed": ev["completed"],
+            }
+            for et, ev in v["entry_types"].items()
+        ]
+        entry_list.sort(
+            key=lambda e: (-e["received"], -e["completed"], e["entry_type"])
+        )
+        rows.append(
+            {
+                "processing_type": name,
+                "received": v["received"],
+                "completed": v["completed"],
+                "entry_types": entry_list,
+            }
+        )
     rows.sort(key=lambda r: (-r["received"], -r["completed"], r["processing_type"]))
 
     return {
@@ -165,6 +210,7 @@ def get_processing_type_chart(
     username: str,
     breakdown: str,
     processing_type: Optional[str] = None,
+    entry_types: Optional[List[str]] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
 ) -> dict:
@@ -172,6 +218,7 @@ def get_processing_type_chart(
     received / on_process are bucketed by start_date,
     completed is bucketed by accomplished_date (same rules as the Insights chart).
     processing_type=None means all processing types.
+    entry_types=None means all entry types.
     """
     breakdown = breakdown.lower().strip()
     if breakdown not in ("day", "month", "year"):
@@ -182,7 +229,7 @@ def get_processing_type_chart(
     # Received and on process, by start_date
     start_col = ApplicationLogs.start_date
     start_exprs = _bucket_exprs(start_col, breakdown)
-    q = _scoped_query(db, user_id, processing_type)
+    q = _scoped_query(db, user_id, processing_type, entry_types)
     if date_from:
         q = q.filter(func.date(start_col) >= date_from)
     if date_to:
@@ -212,7 +259,7 @@ def get_processing_type_chart(
     # Completed, by accomplished_date
     done_col = ApplicationLogs.accomplished_date
     done_exprs = _bucket_exprs(done_col, breakdown)
-    q_done = _scoped_query(db, user_id, processing_type).filter(
+    q_done = _scoped_query(db, user_id, processing_type, entry_types).filter(
         ApplicationLogs.application_status == "COMPLETED",
         done_col.isnot(None),
     )

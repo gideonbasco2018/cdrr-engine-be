@@ -605,6 +605,9 @@ def get_processing_type_chart(
     processing_type: Optional[str] = Query(
         None, description="Processing type. Omit for all types."
     ),
+    entry_types: Optional[List[str]] = Query(
+        None, description="Entry types (repeat the key). Omit for all."
+    ),
     date_from: Optional[date] = Query(None, description="Inclusive start date"),
     date_to: Optional[date] = Query(None, description="Inclusive end date"),
     impersonate: Optional[int] = Query(
@@ -628,6 +631,7 @@ def get_processing_type_chart(
             username=target.username,
             breakdown=breakdown,
             processing_type=processing_type,
+            entry_types=entry_types,
             date_from=date_from,
             date_to=date_to,
         )
