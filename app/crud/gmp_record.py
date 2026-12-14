@@ -331,6 +331,44 @@ def _decked_subquery(db: Session):
     )
 
 
+# ── First deck ────────────────────────────────────────────────────────────────
+def _first_deck_subquery(db: Session):
+    """Every Evaluator log numbered per application, oldest first. rn == 1 is
+    the first time the application was decked: who got it and when."""
+    return (
+        db.query(
+            GMPApplicationLogs.gmp_record_id.label("rid"),
+            GMPApplicationLogs.user_id.label("user_id"),
+            GMPApplicationLogs.user_name.label("user_name"),
+            GMPApplicationLogs.start_date.label("decked_at"),
+            func.row_number().over(
+                partition_by=GMPApplicationLogs.gmp_record_id,
+                order_by=(GMPApplicationLogs.del_index, GMPApplicationLogs.id),
+            ).label("rn"),
+        )
+        .filter(GMPApplicationLogs.application_step == "Evaluator")
+        .subquery()
+    )
+
+
+def _filter_decked_to(db: Session, query, user_id, date_from=None, date_to=None):
+    """Only applications FIRST decked to this person; the dates apply to that
+    first deck. Shared by the list and the filter counts so they agree."""
+    from app.models.user import User
+    person = db.query(User).filter(User.id == user_id).first()
+    first = _first_deck_subquery(db)
+    who = first.c.user_id == user_id
+    if person and person.username:
+        # old logs with no user id are matched by username
+        who = or_(who, and_(first.c.user_id.is_(None), first.c.user_name == person.username))
+    query = query.join(first, and_(first.c.rid == GMPRecord.GMP_ID, first.c.rn == 1)).filter(who)
+    if date_from:
+        query = query.filter(first.c.decked_at >= f"{date_from} 00:00:00")
+    if date_to:
+        query = query.filter(first.c.decked_at <= f"{date_to} 23:59:59")
+    return query
+
+
 # ── Single record ─────────────────────────────────────────────────────────────
 def get_gmp_record(db: Session, record_id: int) -> Optional[GMPRecord]:
     return (
@@ -534,7 +572,13 @@ def get_gmp_records(
     # reference, same as the Decked tab.
     decked_from = filters.get("decked_date_from")
     decked_to   = filters.get("decked_date_to")
-    if decked_from or decked_to:
+    decked_to_user_id = filters.get("decked_to_user_id")
+    if decked_to_user_id:
+        # "Decked to" goes by the FIRST deck only, so an application that came
+        # back to the person (or was decked again) is still one deck. The date
+        # range then applies to that first deck.
+        query = _filter_decked_to(db, query, decked_to_user_id, decked_from, decked_to)
+    elif decked_from or decked_to:
         decked_sub = (
             db.query(
                 GMPApplicationLogs.gmp_record_id.label("rid"),
@@ -1509,18 +1553,70 @@ def get_gmp_step_holders(db: Session, step: Optional[str] = None) -> list:
     return out
 
 
+# ── Who applications were first decked to (for the "Decked to" filter) ────────
+def get_gmp_decked_to_options(
+    db: Session, date_from: Optional[str] = None, date_to: Optional[str] = None,
+) -> list:
+    """People who were the FIRST evaluator of at least one application, with how
+    many applications each. A date range counts only first decks inside it."""
+    from app.models.user import User
+    first = _first_deck_subquery(db)
+    q = (
+        db.query(first.c.user_id, first.c.user_name, GMPRecord.GMP_ID)
+        .select_from(GMPRecord)
+        .join(first, and_(first.c.rid == GMPRecord.GMP_ID, first.c.rn == 1))
+        .filter(or_(GMPRecord.GMP_TRASH.is_(None), GMPRecord.GMP_TRASH != "deleted"))
+    )
+    q = _primary_only(q)
+    if date_from:
+        q = q.filter(first.c.decked_at >= f"{date_from} 00:00:00")
+    if date_to:
+        q = q.filter(first.c.decked_at <= f"{date_to} 23:59:59")
+    rows = q.all()
+    if not rows:
+        return []
+    users = {
+        u.id: u for u in db.query(User).filter(or_(
+            User.id.in_({r[0] for r in rows if r[0] is not None}),
+            User.username.in_({r[1] for r in rows if r[0] is None and r[1]}),
+        )).all()
+    }
+    id_by_username = {u.username: u.id for u in users.values()}
+    counts: Dict[int, int] = {}
+    for user_id, user_name, _record_id in rows:
+        uid = user_id if user_id is not None else id_by_username.get(user_name)
+        if uid is not None:
+            counts[uid] = counts.get(uid, 0) + 1
+    out = []
+    for uid, n in counts.items():
+        u = users.get(uid)
+        full = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'surname', '') or ''}".strip()
+        out.append({
+            "user_id": uid,
+            "count": n,
+            "username": getattr(u, "username", None),
+            "full_name": full or None,
+            "alias": getattr(u, "alias", None),
+        })
+    out.sort(key=lambda x: (x["full_name"] or x["username"] or "").lower())
+    return out
+
+
 # ── Recommendation filter options ─────────────────────────────────────────────
 def get_gmp_recommendation_options(
     db: Session, current_step: Optional[str] = None, holder_user_id: Optional[int] = None,
+    decked_to_user_id: Optional[int] = None,
+    decked_date_from: Optional[str] = None, decked_date_to: Optional[str] = None,
 ) -> list:
     """Every recommendation currently showing in the Queue's Recommendation
     column, with how many applications have it — biggest first. Not-yet-decked
     applications (no logs) are not counted.
 
     With a step and/or a person picked, only THEIR applications are counted —
-    the same rule as the list's current_step / holder_user_id filters (so a
-    number here is exactly what applying that choice returns). With neither,
-    every (non-deleted) application is counted."""
+    the same rule as the list's current_step / holder_user_id /
+    decked_to_user_id filters (so a number here is exactly what applying that
+    choice returns). The decked dates only matter together with "Decked to".
+    With nothing picked, every (non-deleted) application is counted."""
     from app.crud import gmp_logs as _gmp_logs
     # Always limited to applications that are not deleted — the list never shows
     # those, so counting them here would make a number bigger than its result.
@@ -1530,6 +1626,8 @@ def get_gmp_recommendation_options(
     if current_step:
         q = q.filter(GMPRecord.GMP_CURRENT_STEP == current_step)
     q = _filter_held_by(db, q, holder_user_id, current_step)
+    if decked_to_user_id:
+        q = _filter_decked_to(db, q, decked_to_user_id, decked_date_from, decked_date_to)
     ids = [r[0] for r in q.all()]
     counts: Dict[str, int] = {}
     for v in _gmp_logs.get_latest_recommendations(db, ids).values():

@@ -179,6 +179,7 @@ def export_filtered_records(
     compliance_docs_date_received_to: Optional[str] = Query(None),
     decked_date_from: Optional[str] = Query(None),
     decked_date_to: Optional[str] = Query(None),
+    decked_to_user_id: Optional[int] = Query(None, description="Only applications FIRST decked to this user id; the decked dates then apply to that first deck"),
     timeline_risk: Optional[str] = Query(None, pattern="^(near|beyond)(,(near|beyond))?$", description="Comma-separated: near, beyond, or near,beyond — same calc as the Tasks page's filter chips"),
     sort_by: str = Query("GMP_DATE_EXCEL_UPLOAD"),
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),
@@ -232,6 +233,7 @@ def export_filtered_records(
         "compliance_docs_date_received_to": compliance_docs_date_received_to,
         "decked_date_from": decked_date_from,
         "decked_date_to": decked_date_to,
+        "decked_to_user_id": decked_to_user_id,
         "timeline_risk": timeline_risk,
     }
 
@@ -410,6 +412,7 @@ def get_gmp_queue(
     compliance_docs_date_received_to: Optional[str] = Query(None),
     decked_date_from: Optional[str] = Query(None),
     decked_date_to: Optional[str] = Query(None),
+    decked_to_user_id: Optional[int] = Query(None, description="Only applications FIRST decked to this user id; the decked dates then apply to that first deck"),
     timeline_risk: Optional[str] = Query(None, pattern="^(near|beyond)(,(near|beyond))?$", description="Comma-separated: near, beyond, or near,beyond — same calc as the Tasks page's filter chips"),
     sort_by: str = Query("GMP_DATE_EXCEL_UPLOAD"),
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),
@@ -459,6 +462,7 @@ def get_gmp_queue(
         "compliance_docs_date_received_to": compliance_docs_date_received_to,
         "decked_date_from": decked_date_from,
         "decked_date_to": decked_date_to,
+        "decked_to_user_id": decked_to_user_id,
         "timeline_risk": timeline_risk,
     }
 
@@ -596,14 +600,29 @@ def get_step_holders(
     return {"holders": crud.get_gmp_step_holders(db, step)}
 
 
+# ── "Decked to" filter options (static — must be before /{record_id}) ────────
+@router.get("/decked-to-options")
+def get_decked_to_options(
+    decked_date_from: Optional[str] = Query(None),
+    decked_date_to: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    return {"people": crud.get_gmp_decked_to_options(db, decked_date_from, decked_date_to)}
+
+
 # ── Recommendation filter options (static — must be before /{record_id}) ─────
 @router.get("/recommendation-options")
 def get_recommendation_options(
     current_step: Optional[str] = Query(None, description="Only count applications at this step"),
     holder_user_id: Optional[int] = Query(None, description="Only count applications whose open task is held by this user id"),
+    decked_to_user_id: Optional[int] = Query(None, description="Only count applications first decked to this user id"),
+    decked_date_from: Optional[str] = Query(None),
+    decked_date_to: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    return {"options": crud.get_gmp_recommendation_options(db, current_step, holder_user_id)}
+    return {"options": crud.get_gmp_recommendation_options(
+        db, current_step, holder_user_id, decked_to_user_id, decked_date_from, decked_date_to,
+    )}
 
 
 # ── Worksheet in Google Docs (static — must be before /{record_id}) ──────────
