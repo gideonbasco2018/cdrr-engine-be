@@ -15,6 +15,7 @@ from app.crud import dashboard_recent as crud_recent
 from app.schemas.recent_applications import RecentApplicationsResponse
 
 from app.crud import dashboard_detail as crud_detail
+from app.crud import dashboard_processing_type as crud_ptype
 from app.schemas.dashboard_detail import MetricDetailResponse
 from app.models.main_db import MainDB
 from app.models.user import User
@@ -348,6 +349,9 @@ def get_metric_detail(
     received_cent_year: Optional[int] = Query(
         None, description="Filter by year of date received at central"
     ),
+    processing_type: Optional[str] = Query(
+        None, description="Filter by processing type (e.g. 'GLE')"
+    ),
     entry_types: Optional[List[str]] = Query(
         None,
         description="Entry types (repeat the key). ORIGINAL also includes blank entry types.",
@@ -416,6 +420,7 @@ def get_metric_detail(
             app_step=app_step,
             dtn=dtn,
             received_cent_year=received_cent_year,
+            processing_type=processing_type,
             entry_types=entry_types,
             sort_by=sort_by,
             sort_dir=sort_dir,
@@ -558,6 +563,76 @@ def get_in_progress_by_year(
         "total": sum(y["count"] for y in years),
         "years": years,
     }
+
+
+@router.get(
+    "/processing-type-summary",
+    summary="Received and completed counts per processing type",
+)
+def get_processing_type_summary(
+    date_from: Optional[date] = Query(None, description="Inclusive start date"),
+    date_to: Optional[date] = Query(None, description="Inclusive end date"),
+    impersonate: Optional[int] = Query(
+        None, description="Admin only — user_id of target user"
+    ),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_active_user),
+):
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(
+            status_code=422,
+            detail="date_from must be earlier than or equal to date_to.",
+        )
+
+    target = _effective_user(current_user, impersonate, db)
+    data = crud_ptype.get_processing_type_summary(db, target.id, date_from, date_to)
+    return {
+        "username": target.username,
+        "date_from": date_from,
+        "date_to": date_to,
+        **data,
+    }
+
+
+@router.get(
+    "/processing-type-chart",
+    summary="Received / completed time series for one processing type",
+)
+def get_processing_type_chart(
+    breakdown: Literal["day", "month", "year"] = Query(
+        "month", description="Aggregation granularity"
+    ),
+    processing_type: Optional[str] = Query(
+        None, description="Processing type. Omit for all types."
+    ),
+    date_from: Optional[date] = Query(None, description="Inclusive start date"),
+    date_to: Optional[date] = Query(None, description="Inclusive end date"),
+    impersonate: Optional[int] = Query(
+        None, description="Admin only — user_id of target user"
+    ),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_active_user),
+):
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(
+            status_code=422,
+            detail="date_from must be earlier than or equal to date_to.",
+        )
+
+    target = _effective_user(current_user, impersonate, db)
+
+    try:
+        return crud_ptype.get_processing_type_chart(
+            db=db,
+            user_id=target.id,
+            username=target.username,
+            breakdown=breakdown,
+            processing_type=processing_type,
+            date_from=date_from,
+            date_to=date_to,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @router.get(

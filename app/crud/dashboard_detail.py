@@ -116,6 +116,7 @@ def get_metric_detail(
     app_step: Optional[str] = None,
     dtn: Optional[str] = None,
     received_cent_year: Optional[int] = None,
+    processing_type: Optional[str] = None,
     entry_types: Optional[List[str]] = None,
     sort_by: Optional[str] = None,
     sort_dir: str = "asc",
@@ -152,6 +153,21 @@ def get_metric_detail(
         q = q.filter(
             extract("year", MainDB.DB_DATE_RECEIVED_CENT) == received_cent_year
         )
+
+    # ── Processing type filter (Processing Type card) ───────────────────────
+    if processing_type:
+        wanted_type = processing_type.strip().upper()
+        if wanted_type == "UNSPECIFIED":
+            q = q.filter(
+                or_(
+                    MainDB.DB_PROCESSING_TYPE.is_(None),
+                    func.trim(MainDB.DB_PROCESSING_TYPE) == "",
+                )
+            )
+        else:
+            q = q.filter(
+                func.upper(func.trim(MainDB.DB_PROCESSING_TYPE)) == wanted_type
+            )
 
     # ── Entry type filter (multi-select) ────────────────────────────────────
     # ORIGINAL also matches records with no entry type (NULL / blank).
