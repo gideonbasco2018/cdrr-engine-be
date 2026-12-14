@@ -147,7 +147,7 @@ def _cpr_expiry_cases():
 
 
 def _wd_diff(start_col, end_col):
-    _LUT = literal("0123444401234443012345440123456601234566")
+    _LUT = literal("0123444401233334012222340111123400012345001234550")
     n = func.datediff(end_col, start_col)
     w1 = func.weekday(start_col)
     w2 = func.weekday(end_col)
@@ -2440,11 +2440,33 @@ def get_country_year_trend(
     ]
 
 
+def _frp_tat_conds(clean_received, clean_released, entry_types=None) -> list:
+    """Shared filters for the chart/table and the records modal so counts match."""
+    conds = [
+        MainDB.DB_PROCESSING_TYPE == "FRP and CRP",
+        MainDB.DB_DATE_RECEIVED_CENT.isnot(None),
+        MainDB.DB_DATE_RECEIVED_CENT != "",
+        MainDB.DB_DATE_RECEIVED_CENT != "N/A",
+        MainDB.DB_DATE_RELEASED.isnot(None),
+        MainDB.DB_DATE_RELEASED != "",
+        MainDB.DB_DATE_RELEASED != "N/A",
+        MainDB.DB_TRASH.is_(None),
+        func.upper(MainDB.DB_APP_STATUS) == "COMPLETED",
+        clean_received.isnot(None),
+        clean_released.isnot(None),
+    ]
+    keys = _entry_keys(entry_types)
+    if keys:
+        conds.append(_entry_orig_expr().in_(keys))
+    return conds
+
+
 # ── 8. FRP TAT Trend ─────────────────────────────────────────
 def get_analytics_frp_tat_trend(
     db: Session,
     year: str = "All",
     month: str = "All",
+    entry_types: str = None,
 ) -> list:
     clean_received = func.str_to_date(
         func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d"
@@ -2469,19 +2491,7 @@ def get_analytics_frp_tat_trend(
         func.avg(tat_days).cast(Float).label("avg_tat_days"),
         func.min(tat_days).cast(Integer).label("min_tat_days"),
         func.max(tat_days).cast(Integer).label("max_tat_days"),
-    ).filter(
-        MainDB.DB_PROCESSING_TYPE == "FRP and CRP",
-        MainDB.DB_DATE_RECEIVED_CENT.isnot(None),
-        MainDB.DB_DATE_RECEIVED_CENT != "",
-        MainDB.DB_DATE_RECEIVED_CENT != "N/A",
-        MainDB.DB_DATE_RELEASED.isnot(None),
-        MainDB.DB_DATE_RELEASED != "",
-        MainDB.DB_DATE_RELEASED != "N/A",
-        MainDB.DB_TRASH.is_(None),
-        func.upper(MainDB.DB_APP_STATUS) == "COMPLETED",
-        clean_received.isnot(None),
-        clean_released.isnot(None),
-    )
+    ).filter(*_frp_tat_conds(clean_received, clean_released, entry_types))
 
     if year != "All":
         query = query.filter(
@@ -2534,6 +2544,124 @@ def get_analytics_frp_tat_trend(
         and row.year_released
         and row.month_num_released
     ]
+
+
+def get_analytics_frp_tat_entry_types(db: Session) -> list:
+    """Entry types present in the FRP and CRP TAT data."""
+    clean_received = func.str_to_date(
+        func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d"
+    )
+    clean_released = func.str_to_date(
+        func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d"
+    )
+    rows = (
+        db.query(_entry_orig_expr().label("k"), func.count(MainDB.DB_ID).label("n"))
+        .filter(*_frp_tat_conds(clean_received, clean_released))
+        .group_by("k")
+        .all()
+    )
+    return _sorted_counts(rows)
+
+
+def get_analytics_frp_tat_records(
+    db: Session,
+    month: str = "All",
+    entry_types: str = None,
+    timeline_days: str = None,
+    date_mode: str = "received",
+    years: str = None,
+    buckets: str = None,
+    doc_types: str = None,
+    tat_days: int = None,
+    search: str = None,
+    sort: str = "received",
+    page: int = 1,
+    page_size: int = 25,
+) -> dict:
+    clean_received = func.str_to_date(
+        func.left(MainDB.DB_DATE_RECEIVED_CENT, 10), "%Y-%m-%d"
+    )
+    clean_released = func.str_to_date(
+        func.left(MainDB.DB_DATE_RELEASED, 10), "%Y-%m-%d"
+    )
+    tat = _wd_diff(clean_received, clean_released)
+    basis = clean_released if date_mode == "released" else clean_received
+
+    q = db.query(
+        MainDB.DB_ID,
+        MainDB.DB_DTN,
+        MainDB.DB_PROD_BR_NAME,
+        MainDB.DB_PROD_GEN_NAME,
+        MainDB.DB_ENTRY_TYPE,
+        MainDB.DB_TYPE_DOC_RELEASED,
+        MainDB.DB_DATE_RECEIVED_CENT,
+        MainDB.DB_DATE_RELEASED,
+        tat.label("tat_days"),
+    ).filter(*_frp_tat_conds(clean_received, clean_released, entry_types))
+
+    # same month filter as the trend (received OR released)
+    if month != "All":
+        q = q.filter(
+            or_(
+                func.month(clean_received) == int(month),
+                func.month(clean_released) == int(month),
+            )
+        )
+    if timeline_days == "__NONE__":
+        q = q.filter(MainDB.DB_TIMELINE_CITIZEN_CHARTER.is_(None))
+    elif timeline_days:
+        q = q.filter(MainDB.DB_TIMELINE_CITIZEN_CHARTER == timeline_days)
+    if years:
+        q = q.filter(func.year(basis).in_([int(y) for y in years.split("|") if y]))
+    if buckets:
+        # "2026-3|2026-4"
+        pairs = [b.split("-") for b in buckets.split("|") if b]
+        q = q.filter(
+            or_(
+                *[
+                    and_(func.year(basis) == int(y), func.month(basis) == int(m))
+                    for y, m in pairs
+                ]
+            )
+        )
+    if doc_types is not None:
+        # raw DB_TYPE_DOC_RELEASED values; "" = blank
+        q = q.filter(
+            func.coalesce(MainDB.DB_TYPE_DOC_RELEASED, "").in_(doc_types.split("|"))
+        )
+    if tat_days is not None:
+        q = q.filter(tat == tat_days)
+    if search:
+        q = q.filter(func.concat(MainDB.DB_DTN, "").like(f"%{search}%"))
+
+    total = q.count()
+    order = {"tat_desc": tat.desc(), "tat_asc": tat.asc()}.get(
+        sort, clean_received.asc()
+    )
+    rows = (
+        q.order_by(order, MainDB.DB_ID)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+
+    return {
+        "total": total,
+        "data": [
+            {
+                "db_id": r.DB_ID,
+                "dtn": str(r.DB_DTN) if r.DB_DTN else None,
+                "brand_name": r.DB_PROD_BR_NAME or None,
+                "generic_name": r.DB_PROD_GEN_NAME or None,
+                "entry_type": r.DB_ENTRY_TYPE or None,
+                "type_doc_released": r.DB_TYPE_DOC_RELEASED or None,
+                "date_received_cent": str(r.DB_DATE_RECEIVED_CENT)[:10],
+                "date_released": str(r.DB_DATE_RELEASED)[:10],
+                "tat_days": int(r.tat_days) if r.tat_days is not None else None,
+            }
+            for r in rows
+        ],
+    }
 
 
 # ── 9. FRP & CRP — TAT Outliers ──────────────────────────────

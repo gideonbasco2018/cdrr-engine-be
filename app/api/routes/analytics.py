@@ -828,10 +828,55 @@ def get_backlog_projection_route(
 def get_frp_tat_trend(
     year: str = Query("All"),
     month: str = Query("All"),
+    entry_types: str = Query(
+        None, description="Pipe-separated entry types; __NONE__ = blank"
+    ),
     db: Session = Depends(get_db),
 ):
-    data = crud_analytics.get_analytics_frp_tat_trend(db, year=year, month=month)
+    data = crud_analytics.get_analytics_frp_tat_trend(
+        db, year=year, month=month, entry_types=entry_types
+    )
     return {"data": data}
+
+
+@router.get("/frp-tat-trend/entry-types")
+def get_frp_tat_entry_types(db: Session = Depends(get_db)):
+    return {"data": crud_analytics.get_analytics_frp_tat_entry_types(db)}
+
+
+@router.get("/frp-tat-trend/records")
+def get_frp_tat_records(
+    month: str = Query("All"),
+    entry_types: str = Query(
+        None, description="Pipe-separated entry types; __NONE__ = blank"
+    ),
+    timeline_days: str = Query(None, description="Track, or __NONE__"),
+    date_mode: str = Query("received", description="received|released"),
+    years: str = Query(None, description="Pipe-separated years"),
+    buckets: str = Query(None, description="Pipe-separated YYYY-M"),
+    doc_types: str = Query(None, description="Pipe-separated raw doc types"),
+    tat_days: int = Query(None, description="Exact TAT (for min / max)"),
+    search: str = Query(None, description="Filter by DTN"),
+    sort: str = Query("received", description="received|tat_desc|tat_asc"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    return crud_analytics.get_analytics_frp_tat_records(
+        db,
+        month=month,
+        entry_types=entry_types,
+        timeline_days=timeline_days,
+        date_mode=date_mode,
+        years=years,
+        buckets=buckets,
+        doc_types=doc_types,
+        tat_days=tat_days,
+        search=search,
+        sort=sort,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.get("/frp-tat-outliers", response_model=AnalyticsFRPTATOutlierResponse)
