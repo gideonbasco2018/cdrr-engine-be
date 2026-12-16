@@ -7,18 +7,22 @@ Mirrors the production app/crud/application_logs.py pattern:
   - reassign      : close current log + open new for different assignee
   - reroute       : close current log + open new at a different step
   - mark_received : flip is_received = 1
+  - mark_opened   : flip is_read = 1 (the task's own assignee only)
   - toggle_star   : flip is_starred
   - get_last_index: highest del_index for a record
+  - edit_log_remark : rewrite one step's remark + write a field-audit row
 """
+import uuid
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, and_, or_
 from typing import Optional, List, Tuple, Dict, Any
 from datetime import datetime, timezone, timedelta
-from app.models.gmp_record import GMPApplicationLogs, GMPRecord
+from app.models.gmp_record import GMPApplicationLogs, GMPRecord, GMPFieldAuditLog
 from app.models.application_document import ApplicationDocument
 from app.models.user import User
 from app.crud.notification import create_notification, already_notified_today
 from app.crud.gmp_record import (
+    _normalize,
     GMP_MULTI_ASSIGNEE_STEPS,
     GMP_UNCLAIMED_STEP_GROUPS,
     GMP_UNCLAIMED_STATUS,
@@ -662,6 +666,44 @@ def update_log(
     return log
 
 
+def edit_log_remark(
+    db: Session,
+    log_id: int,
+    new_text: str,
+    user_name: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> Optional[GMPApplicationLogs]:
+    """
+    Rewrite one step log's remark (the pencil on the Application Info Remarks
+    card) and leave a field-audit row: old text, new text, who, which step.
+    Unchanged text writes nothing. update_log above stays audit-free on purpose
+    — the Step 4 form uses it to complete a task, which is not an edit.
+    """
+    log = get_log_by_id(db, log_id)
+    if not log:
+        return None
+    old_text = log.application_remarks
+    if _normalize(old_text) == _normalize(new_text):
+        return log
+    log.application_remarks = new_text
+    db.add(GMPFieldAuditLog(
+        gmp_record_id=log.gmp_record_id,
+        field_name="application_remarks",
+        field_label="Step Remarks",
+        old_value=_normalize(old_text),
+        new_value=_normalize(new_text),
+        action_type="UPDATE",
+        gmp_log_id=log.id,
+        step_context=log.application_step,
+        session_id=str(uuid.uuid4()),
+        user_name=user_name,
+        user_id=user_id,
+    ))
+    db.commit()
+    db.refresh(log)
+    return log
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Advance step
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1136,6 +1178,24 @@ def mark_received(
     log.received_by = received_by_username
     db.commit()
     db.refresh(log)
+    return log
+
+
+def mark_opened(
+    db: Session, log_id: int, user_id: int
+) -> Optional[GMPApplicationLogs]:
+    """Set is_read = 1, only when the task belongs to this user. updated_at is
+    left as it was: opening a task is not a change to it."""
+    log = get_log_by_id(db, log_id)
+    if not log:
+        return None
+    if log.user_id == user_id and not log.is_read:
+        db.query(GMPApplicationLogs).filter(GMPApplicationLogs.id == log_id).update(
+            {"is_read": 1, "updated_at": GMPApplicationLogs.updated_at},
+            synchronize_session=False,
+        )
+        db.commit()
+        db.refresh(log)
     return log
 
 
