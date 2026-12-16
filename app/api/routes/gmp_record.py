@@ -15,6 +15,7 @@ from app.schemas.gmp_record import (
     GMPApplicationLogUpdate, GMPReassignRequest, GMPRerouteRequest,
     GMPAddIssuanceRequest, GMPIssuanceFieldsUpdate, GMPReopenRequest,
     GMPResolveOrCreateByDtnRequest, GMPResolveOrCreateByDtnResponse,
+    GMPLogRemarkUpdate,
 )
 from app.crud import gmp_record as crud
 from app.crud import gmp_logs
@@ -868,6 +869,21 @@ def mark_task_received(
     return log
 
 
+# ── Mark task opened (static prefix /logs/) ───────────────────────────────────
+# Recorded only when the logged-in user is the task's assignee.
+@router.patch("/logs/{log_id}/read", response_model=GMPApplicationLogResponse)
+def mark_task_opened(
+    log_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    log = gmp_logs.mark_opened(db, log_id, current_user.id)
+    if not log:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Log {log_id} not found")
+    return log
+
+
 # ── Toggle star (static prefix /logs/) ────────────────────────────────────────
 # ── Claim an unassigned (UNCLAIMED) task ──────────────────────────────────────
 # Only members of the step's group may claim; first one wins (atomic update in
@@ -1281,6 +1297,39 @@ def update_log(
     # the raw unparsed string on failure.
     update_data = req.model_dump(exclude_unset=True)
     log = gmp_logs.update_log(db, log_id, update_data)
+    if not log:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Log {log_id} not found")
+    return log
+
+
+# ── Edit one step's remark (pencil on the Application Info Remarks card) ──────
+# Unlike update_log above, this leaves a Field Audit Log row (old → new), and
+# only the remark's author (the user who held that step) may edit it.
+@router.patch("/logs/{log_id}/remarks", response_model=GMPApplicationLogResponse)
+def edit_log_remark(
+    log_id: int,
+    req: GMPLogRemarkUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    text = (req.application_remarks or "").strip()
+    if not text:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Remark can't be empty.")
+    existing = gmp_logs.get_log_by_id(db, log_id)
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Log {log_id} not found")
+    # A step remark belongs to whoever held that step: matched on user_id.
+    if existing.user_id is None or existing.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Only the person who wrote this remark can edit it.")
+    log = gmp_logs.edit_log_remark(
+        db, log_id, text,
+        user_name=getattr(current_user, "username", None),
+        user_id=getattr(current_user, "id", None),
+    )
     if not log:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"Log {log_id} not found")

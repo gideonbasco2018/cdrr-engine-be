@@ -29,33 +29,41 @@ router = APIRouter(
 
 @router.get("/kpi-summary", response_model=FRPKpiSummaryResponse)
 def get_kpi_summary(
+    date_from: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received from, YYYY-MM"),
+    date_to:   Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received to, YYYY-MM"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """Get top-level KPI summary numbers for the FRP monitoring dashboard."""
-    return crud.get_kpi_summary(db)
+    return crud.get_kpi_summary(db, date_from=date_from, date_to=date_to)
 
 
 @router.get("/status-distribution", response_model=FRPStatusDistributionResponse)
 def get_status_distribution(
+    date_from: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received from, YYYY-MM"),
+    date_to:   Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received to, YYYY-MM"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """Get the breakdown of applications by their current status."""
-    return crud.get_status_distribution(db)
+    return crud.get_status_distribution(db, date_from=date_from, date_to=date_to)
 
 
 @router.get("/doc-types", response_model=FRPDocTypesResponse)
 def get_doc_types(
+    date_from: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received from, YYYY-MM"),
+    date_to:   Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received to, YYYY-MM"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """Get the breakdown of applications by document type."""
-    return crud.get_doc_types(db)
+    return crud.get_doc_types(db, date_from=date_from, date_to=date_to)
 
 
 @router.get("/top-countries", response_model=FRPTopCountriesResponse)
 def get_top_countries(
+    date_from: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received from, YYYY-MM"),
+    date_to:   Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received to, YYYY-MM"),
     entity_type: str = Query(
         "manufacturer",
         description="manufacturer|trader|importer|distributor|repacker",
@@ -67,16 +75,18 @@ def get_top_countries(
     Get the top countries associated with a given supply-chain entity
     type (manufacturer, trader, importer, distributor, or repacker).
     """
-    return crud.get_top_countries(db, entity_type=entity_type)
+    return crud.get_top_countries(db, entity_type=entity_type, date_from=date_from, date_to=date_to)
 
 
 @router.get("/product-categories", response_model=FRPProductCategoriesResponse)
 def get_product_categories(
+    date_from: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received from, YYYY-MM"),
+    date_to:   Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received to, YYYY-MM"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """Get the breakdown of applications by product category."""
-    return crud.get_product_categories(db)
+    return crud.get_product_categories(db, date_from=date_from, date_to=date_to)
 
 
 @router.get("/compliance", response_model=FRPComplianceResponse)
@@ -122,11 +132,13 @@ def get_alerts(
 
 @router.get("/app-status-breakdown")
 def get_app_status_breakdown(
+    date_from: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received from, YYYY-MM"),
+    date_to:   Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$", description="Received to, YYYY-MM"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """Get application counts grouped by status, used for dashboard charts."""
-    return crud.get_app_status_breakdown(db)
+    return crud.get_app_status_breakdown(db, date_from=date_from, date_to=date_to)
 
 
 @router.get("/reviewer-workload")

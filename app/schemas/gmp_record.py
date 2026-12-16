@@ -201,6 +201,11 @@ class GMPApplicationLogUpdate(BaseModel):
         return _coerce_datetime(v)
 
 
+# Body of PATCH /gmp/logs/{id}/remarks (the pencil on a step remark).
+class GMPLogRemarkUpdate(BaseModel):
+    application_remarks: str
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Reassign request body
 # ─────────────────────────────────────────────────────────────────────────────
