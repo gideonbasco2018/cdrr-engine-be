@@ -1,6 +1,7 @@
 # app/crud/frp_monitoring.py
 from sqlalchemy.orm import Session
 from sqlalchemy import func, and_, or_, desc, Float
+import re
 from typing import Optional
 from datetime import datetime
 from calendar import monthrange
@@ -13,6 +14,35 @@ FRP_TYPE = "FRP and CRP"
 # Reusable base query filtered to FRP only
 def _frp_query(db: Session):
     return db.query(MainDB).filter(MainDB.DB_PROCESSING_TYPE == FRP_TYPE)
+
+
+_YM = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _range_conds(col, date_from: Optional[str], date_to: Optional[str]) -> list:
+    """
+    From–To filter for the page-wide picker. date_from / date_to are 'YYYY-MM'
+    (either may be empty). Dates are stored as 'YYYY-MM-DD' strings, so plain
+    string compares work. Returns an empty list when nothing is picked.
+    """
+    date_from = date_from if date_from and _YM.match(date_from) else None
+    date_to   = date_to   if date_to   and _YM.match(date_to)   else None
+    if not date_from and not date_to:
+        return []
+    conds = [col.isnot(None), col != "", col != "N/A"]
+    if date_from:
+        conds.append(col >= f"{date_from}-01")
+    if date_to:
+        y, m = int(date_to[:4]), int(date_to[5:])
+        ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+        conds.append(col < f"{ny:04d}-{nm:02d}-01")   # before the next month starts
+    return conds
+
+
+def _received_in(date_from: Optional[str], date_to: Optional[str]) -> list:
+    """Filter list for 'received within the picked range' (empty = no filter)."""
+    return _range_conds(MainDB.DB_DATE_RECEIVED_CENT, date_from, date_to)
+
 
 # ✅ AFTER — on-process only, always compare against today
 def _compute_overdue_ids(db: Session) -> list:
@@ -67,13 +97,18 @@ def get_overdue_count(db: Session) -> int:
 
 
 
-def get_kpi_summary(db: Session) -> dict:
+def get_kpi_summary(db: Session, date_from: Optional[str] = None, date_to: Optional[str] = None) -> dict:
     now = datetime.now()
     month_start = now.strftime("%Y-%m-01")
     month_end   = now.strftime(f"%Y-%m-{monthrange(now.year, now.month)[1]:02d}")
 
+    # Total Applications follows the year/month picker (by date received)
+    total = db.query(func.count(MainDB.DB_ID)).filter(
+        MainDB.DB_PROCESSING_TYPE == FRP_TYPE,
+        *_received_in(date_from, date_to),
+    ).scalar() or 0
+
     base  = db.query(func.count(MainDB.DB_ID)).filter(MainDB.DB_PROCESSING_TYPE == FRP_TYPE)
-    total = base.scalar() or 0
 
     cpr_released = base.filter(MainDB.DB_TYPE_DOC_RELEASED.ilike("%CPR%")).scalar() or 0
 
@@ -91,11 +126,17 @@ def get_kpi_summary(db: Session) -> dict:
         ),
     ).scalar() or 0
 
+    # Released: within the picked range if any, else the current month
+    released_conds = _range_conds(MainDB.DB_DATE_RELEASED, date_from, date_to)
+    if not released_conds:
+        released_conds = [
+            MainDB.DB_DATE_RELEASED >= month_start,
+            MainDB.DB_DATE_RELEASED <= month_end,
+        ]
     released_this_month = db.query(func.count(MainDB.DB_ID)).filter(
         MainDB.DB_PROCESSING_TYPE == FRP_TYPE,
         func.upper(MainDB.DB_APP_STATUS) == "COMPLETED",
-        MainDB.DB_DATE_RELEASED >= month_start,
-        MainDB.DB_DATE_RELEASED <= month_end,
+        *released_conds,
         MainDB.DB_DATE_RELEASED.isnot(None),
         MainDB.DB_DATE_RELEASED != "",
         MainDB.DB_DATE_RELEASED != "N/A",
@@ -156,13 +197,14 @@ def get_kpi_summary(db: Session) -> dict:
     }
 
 
-def get_status_distribution(db: Session) -> dict:
+def get_status_distribution(db: Session, date_from: Optional[str] = None, date_to: Optional[str] = None) -> dict:
     rows = (
         db.query(MainDB.DB_APP_TYPE, func.count(MainDB.DB_ID).label("cnt"))
         .filter(
             MainDB.DB_PROCESSING_TYPE == FRP_TYPE,
             MainDB.DB_APP_TYPE.isnot(None),
             MainDB.DB_APP_TYPE != "",
+            *_received_in(date_from, date_to),
         )
         .group_by(MainDB.DB_APP_TYPE)
         .order_by(desc("cnt"))
@@ -173,10 +215,10 @@ def get_status_distribution(db: Session) -> dict:
     return {"total": total, "data": data}
 
 
-def get_doc_types(db: Session) -> dict:
+def get_doc_types(db: Session, date_from: Optional[str] = None, date_to: Optional[str] = None) -> dict:
     rows = (
         db.query(MainDB.DB_TYPE_DOC_RELEASED, func.count(MainDB.DB_ID).label("cnt"))
-        .filter(MainDB.DB_PROCESSING_TYPE == FRP_TYPE)
+        .filter(MainDB.DB_PROCESSING_TYPE == FRP_TYPE, *_received_in(date_from, date_to))
         .group_by(MainDB.DB_TYPE_DOC_RELEASED)
         .order_by(desc("cnt"))
         .all()
@@ -208,14 +250,21 @@ COUNTRY_COL_MAP = {
 }
 
 
-def get_top_countries(db: Session, entity_type: str = "manufacturer") -> dict:
+def get_top_countries(
+    db: Session,
+    entity_type: str = "manufacturer",
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+) -> dict:
     col  = COUNTRY_COL_MAP.get(entity_type, MainDB.DB_PROD_MANU_COUNTRY)
+    period = _received_in(date_from, date_to)
     rows = (
         db.query(col.label("country"), func.count(MainDB.DB_ID).label("total"))
         .filter(
             MainDB.DB_PROCESSING_TYPE == FRP_TYPE,
             col.isnot(None),
             col != "",
+            *period,
         )
         .group_by(col)
         .order_by(desc("total"))
@@ -227,11 +276,13 @@ def get_top_countries(db: Session, entity_type: str = "manufacturer") -> dict:
             MainDB.DB_PROCESSING_TYPE == FRP_TYPE,
             col == r.country,
             MainDB.DB_TYPE_DOC_RELEASED.ilike("%CPR%"),
+            *period,
         ).scalar() or 0
         rejected = db.query(func.count(MainDB.DB_ID)).filter(
             MainDB.DB_PROCESSING_TYPE == FRP_TYPE,
             col == r.country,
             MainDB.DB_TYPE_DOC_RELEASED.ilike("%LOD%"),
+            *period,
         ).scalar() or 0
         data.append({
             "country":  r.country,
@@ -243,7 +294,7 @@ def get_top_countries(db: Session, entity_type: str = "manufacturer") -> dict:
     return {"entity_type": entity_type, "data": data}
 
 
-def get_product_categories(db: Session) -> dict:
+def get_product_categories(db: Session, date_from: Optional[str] = None, date_to: Optional[str] = None) -> dict:
     # Try each column in priority order until one has data
     for col in [
         MainDB.DB_PHARMA_PROD_CAT_LABEL,
@@ -257,6 +308,7 @@ def get_product_categories(db: Session) -> dict:
                 MainDB.DB_PROCESSING_TYPE == FRP_TYPE,
                 col.isnot(None),
                 col != "",
+                *_received_in(date_from, date_to),
             )
             .group_by(col)
             .order_by(desc("cnt"))
@@ -490,13 +542,14 @@ def get_alerts(db: Session) -> dict:
     return {"data": alerts}
 
 
-def get_app_status_breakdown(db: Session) -> dict:
+def get_app_status_breakdown(db: Session, date_from: Optional[str] = None, date_to: Optional[str] = None) -> dict:
     rows = (
         db.query(MainDB.DB_APP_STATUS, func.count(MainDB.DB_ID).label("cnt"))
         .filter(
             MainDB.DB_PROCESSING_TYPE == FRP_TYPE,
             MainDB.DB_APP_STATUS.isnot(None),
             MainDB.DB_APP_STATUS != "",
+            *_received_in(date_from, date_to),
         )
         .group_by(MainDB.DB_APP_STATUS)
         .order_by(desc("cnt"))
