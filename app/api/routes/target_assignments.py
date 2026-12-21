@@ -717,6 +717,7 @@ def get_released_tasks(
     credit: str = "all",
     sort_by: str | None = None,
     sort_dir: str | None = None,
+    include_rerouted: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -735,6 +736,7 @@ def get_released_tasks(
         credit=credit,
         sort_by=sort_by,
         sort_dir=sort_dir,
+        include_rerouted=include_rerouted,
     )
     total_pages = math.ceil(total / page_size) if total else 0
     return {
