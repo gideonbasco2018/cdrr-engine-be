@@ -2455,7 +2455,9 @@ def _released_window(weeks, week_start: str | None):
     return first, this_week + _timedelta(days=7), starts
 
 
-def _released_rows(db: Session, start: date, end: date) -> List[dict]:
+def _released_rows(
+    db: Session, start: date, end: date, include_rerouted: bool = False
+) -> List[dict]:
     status_expr = func.upper(func.trim(ApplicationLogs.application_status))
     step_expr = func.upper(func.trim(ApplicationLogs.application_step))
 
@@ -2530,6 +2532,30 @@ def _released_rows(db: Session, start: date, end: date) -> List[dict]:
                 qe_of[main_id] = uid
             elif step_key == "S&E":
                 se_of[main_id] = uid
+
+    # Optional: credit the re-routed Quality Evaluation owner when there is
+    # no regular Quality Evaluation log
+    rr = _reroute_clause() if include_rerouted else None
+    if rr is not None:
+        for chunk in _chunks(ids):
+            rerouted = (
+                db.query(ApplicationLogs.main_db_id, ApplicationLogs.user_id)
+                .filter(
+                    ApplicationLogs.main_db_id.in_(chunk),
+                    step_expr == "QUALITY EVALUATION",
+                    ApplicationLogs.user_id.isnot(None),
+                    rr,
+                )
+                .order_by(ApplicationLogs.created_at.asc(), ApplicationLogs.id.asc())
+                .all()
+            )
+            # later logs overwrite earlier ones, so the latest owner wins
+            for main_id, uid in dict(rerouted).items():
+                if main_id in qe_of:
+                    continue
+                qe_of[main_id] = uid
+                handlers_of[main_id].setdefault(uid, set()).add("evaluator")
+                steps_of[main_id].setdefault(uid, set()).add("QUALITY EVALUATION")
 
     user_ids = {uid for h in handlers_of.values() for uid in h}
     names: dict = {}
@@ -2772,9 +2798,12 @@ def get_released_tasks_paginated(
     credit: str | None = "all",
     sort_by: str | None = None,
     sort_dir: str | None = None,
+    include_rerouted: bool = False,
 ):
     start, end, _ = _released_window(weeks, week_start)
-    rows = _filter_released(_released_rows(db, start, end), app_type, entry_type)
+    rows = _filter_released(
+        _released_rows(db, start, end, include_rerouted), app_type, entry_type
+    )
 
     if evaluator_id:
         wanted = _split_multi(evaluator_id)
