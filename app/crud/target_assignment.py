@@ -2500,6 +2500,8 @@ def _released_rows(db: Session, start: date, end: date) -> List[dict]:
     handlers_of: dict = defaultdict(dict)  # main_id -> {user_id: {stages}}
     latest_of: dict = defaultdict(dict)  # main_id -> {stage: user_id}
     steps_of: dict = defaultdict(dict)  # main_id -> {user_id: {STEP, ...}}
+    qe_of: dict = {}  # main_id -> latest Quality Evaluation user_id
+    se_of: dict = {}  # main_id -> S&E user_id
     for chunk in _chunks(ids):
         logs = (
             db.query(
@@ -2520,9 +2522,14 @@ def _released_rows(db: Session, start: date, end: date) -> List[dict]:
             stage = _STEP_TO_STAGE.get((step or "").strip().upper())
             if not stage:
                 continue
+            step_key = (step or "").strip().upper()
             handlers_of[main_id].setdefault(uid, set()).add(stage)
             latest_of[main_id][stage] = uid
-            steps_of[main_id].setdefault(uid, set()).add((step or "").strip().upper())
+            steps_of[main_id].setdefault(uid, set()).add(step_key)
+            if step_key == "QUALITY EVALUATION":
+                qe_of[main_id] = uid
+            elif step_key == "S&E":
+                se_of[main_id] = uid
 
     user_ids = {uid for h in handlers_of.values() for uid in h}
     names: dict = {}
@@ -2543,7 +2550,8 @@ def _released_rows(db: Session, start: date, end: date) -> List[dict]:
         proc_type,
     ) in found:
         latest = latest_of.get(main_id, {})
-        ev_id = latest.get("evaluator")
+        # Evaluator column: Quality Evaluation owner only (S&E is separate)
+        ev_id = qe_of.get(main_id)
         received_day = _parse_iso_day(received)
         out.append(
             {
@@ -2555,6 +2563,7 @@ def _released_rows(db: Session, start: date, end: date) -> List[dict]:
                 "handler_steps": steps_of.get(main_id, {}),
                 "evaluator_id": ev_id,
                 "evaluator_name": names.get(ev_id) or "Unassigned",
+                "se_name": names.get(se_of.get(main_id)),
                 "checker_name": names.get(latest.get("checker")),
                 "supervisor_name": names.get(latest.get("supervisor")),
                 "names": names,
