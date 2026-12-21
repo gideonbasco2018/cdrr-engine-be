@@ -374,6 +374,7 @@ class ReleasedTaskOut(BaseModel):
     released_at: datetime
     evaluator_id: Optional[int] = None
     evaluator_name: str = "Unassigned"
+    se_name: Optional[str] = None
     checker_name: Optional[str] = None
     supervisor_name: Optional[str] = None
     app_type: Optional[str] = None
