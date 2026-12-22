@@ -1136,3 +1136,270 @@ def get_eservices_stats(ignore_format: bool = True) -> Dict[str, int]:
             return {key: int(value) for key, value in row._mapping.items()}
     finally:
         engine.dispose()
+
+
+# ==================== COMBINED (MANUAL + ESERVICES) ====================
+COMBINED_DRUGS = """
+    (
+        SELECT
+            'Manual' AS source,
+            CONCAT('manual-', LPAD(id, 12, '0')) AS uid,
+            reference_number, registration_number, generic_name, brand_name,
+            dosage_strength, dosage_form, classification, packaging,
+            pharmacologic_category, manufacturer, country_of_origin, trader,
+            importer, distributor, app_type, NULL AS prod_info,
+            issuance_date, expiry_date, uploaded_by, date_uploaded,
+            is_canceled, canceled_by, date_canceled, date_modified
+        FROM cdrr_manual.fda_drug_registrations
+        UNION ALL
+        SELECT
+            'EServices',
+            CONCAT('eservices-', LPAD(drug_ID, 12, '0')),
+            NULL, registration_number, generic_name, brand_name,
+            dosage_strength, dosage_form, classification, packaging,
+            pharmacologic_category, manufacturer, country_of_origin, trader,
+            importer, distributor, app_type, prod_info,
+            issuance_date, expiry_date, published_by, published_date,
+            is_canceled, NULL, NULL, date_modified
+        FROM cdrr_manual.drug_products
+    )
+"""
+
+
+def get_combined_drugs(
+    page: int = 1,
+    page_size: int = 100,
+    search: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    sort_order: str = "desc",
+    uploaded_by: Optional[str] = None,
+    date_uploaded_from=None,
+    date_uploaded_to=None,
+    column_filters: Optional[Dict[str, str]] = None,
+    hide_duplicates: bool = False,
+    hide_canceled: bool = True,
+    hide_expired: bool = False,
+    include_canceled: bool = False,
+    expired_only: bool = False,
+    duplicates_only: bool = False,
+    ignore_format: bool = True,
+) -> Dict[str, Any]:
+    conditions = ["1=1"]
+    params = {}
+    join = ""
+    key = eservices_key(ignore_format)
+    has_reg = "TRIM(registration_number) NOT IN ('', 'N/A')"
+    allowed = (SORTABLE_COLUMNS - {"id"}) | {"prod_info", "source"}
+
+    if duplicates_only:
+        conditions.append(NOT_CANCELED)
+        conditions.append(f"""
+            {key} IN (
+                SELECT reg_no FROM (
+                    SELECT {key} AS reg_no
+                    FROM {COMBINED_DRUGS} AS pool
+                    WHERE {NOT_CANCELED} AND {has_reg}
+                    GROUP BY reg_no
+                    HAVING COUNT(*) >= 2
+                ) AS duplicate_numbers
+            )
+        """)
+    else:
+        if include_canceled:
+            conditions.append("is_canceled = 'Y'")
+        elif hide_canceled:
+            conditions.append(NOT_CANCELED)
+        if expired_only:
+            conditions.append("expiry_date < CURDATE()")
+        elif hide_expired:
+            conditions.append("(expiry_date IS NULL OR expiry_date >= CURDATE())")
+        if hide_duplicates and not include_canceled:
+            join = f"""
+                LEFT JOIN (
+                    SELECT CAST(
+                        SUBSTRING_INDEX(
+                            GROUP_CONCAT(uid ORDER BY date_uploaded DESC, uid DESC), ',', 1
+                        ) AS CHAR(30)
+                    ) AS latest_uid
+                    FROM {COMBINED_DRUGS} AS pool
+                    WHERE {NOT_CANCELED} AND {has_reg}
+                    GROUP BY {key}
+                ) AS latest ON latest.latest_uid = combined.uid
+            """
+            conditions.append("""
+                (
+                    is_canceled = 'Y'
+                    OR registration_number IS NULL
+                    OR TRIM(registration_number) IN ('', 'N/A')
+                    OR latest.latest_uid IS NOT NULL
+                )
+            """)
+
+    if search:
+        conditions.append(
+            "(registration_number LIKE :search OR reference_number LIKE :search "
+            "OR generic_name LIKE :search OR brand_name LIKE :search)"
+        )
+        params["search"] = f"%{search}%"
+    if uploaded_by:
+        conditions.append("uploaded_by = :uploaded_by")
+        params["uploaded_by"] = uploaded_by
+    if date_uploaded_from:
+        conditions.append("date_uploaded >= :date_from")
+        params["date_from"] = date_uploaded_from
+    if date_uploaded_to:
+        conditions.append("date_uploaded < DATE_ADD(:date_to, INTERVAL 1 DAY)")
+        params["date_to"] = date_uploaded_to
+
+    for idx, (column, value) in enumerate((column_filters or {}).items()):
+        if value in (None, ""):
+            continue
+        name = f"colf_{idx}"
+        base, _sep, bound = column.rpartition("_")
+        if base in ("issuance_date", "expiry_date") and bound in ("from", "to"):
+            operator = ">=" if bound == "from" else "<="
+            conditions.append(f"{base} {operator} :{name}")
+            params[name] = value
+        elif column in allowed:
+            conditions.append(f"{column} LIKE :{name}")
+            params[name] = f"%{value}%"
+
+    from_where = (
+        f"FROM {COMBINED_DRUGS} AS combined {join} " f"WHERE {' AND '.join(conditions)}"
+    )
+    default_order = key if duplicates_only else "date_uploaded"
+    order_column = sort_by if sort_by in allowed else default_order
+    direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+
+    engine = get_fda_db_engine()
+    try:
+        with engine.connect() as connection:
+            total = connection.execute(
+                text(f"SELECT COUNT(*) {from_where}"), params
+            ).scalar()
+            result = connection.execute(
+                text(
+                    f"SELECT combined.*, combined.uid AS id {from_where} "
+                    f"ORDER BY {order_column} {direction}, combined.uid {direction} "
+                    "LIMIT :limit OFFSET :offset"
+                ),
+                {**params, "limit": page_size, "offset": (page - 1) * page_size},
+            )
+            drugs = [serialize_drug(row) for row in result]
+
+        total_pages = (total + page_size - 1) // page_size
+        return {
+            "drugs": drugs,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "has_next": page < total_pages,
+            "has_prev": page > 1,
+        }
+    finally:
+        engine.dispose()
+
+
+# ==================== ANALYTICS ====================
+from collections import Counter
+
+
+def get_drug_analytics(
+    source: str = "combined",
+    hide_duplicates: bool = True,
+    hide_canceled: bool = True,
+    hide_expired: bool = True,
+) -> Dict[str, Any]:
+    source_filter = {
+        "manual": "source = 'Manual'",
+        "eservices": "source = 'EServices'",
+    }.get(source, "1=1")
+
+    engine = get_fda_db_engine()
+    try:
+        with engine.connect() as connection:
+            rows = connection.execute(text(f"""
+                SELECT source, uid, registration_number, classification,
+                       dosage_form, country_of_origin, expiry_date,
+                       date_uploaded, is_canceled, CURDATE() AS today
+                FROM {COMBINED_DRUGS} AS combined
+                WHERE {source_filter}
+            """)).mappings().all()
+    finally:
+        engine.dispose()
+
+    def reg_key(row):
+        reg = (row["registration_number"] or "").strip().upper()
+        if reg in ("", "N/A"):
+            return None
+        if source != "manual":
+            reg = reg.replace(" ", "").replace("-", "")
+        return reg
+
+    def expiry(row):
+        value = row["expiry_date"]
+        return value.date() if isinstance(value, datetime) else value
+
+    latest = {}
+    copies = Counter()
+    for row in rows:
+        key = reg_key(row)
+        if key is None or row["is_canceled"] == "Y":
+            continue
+        copies[key] += 1
+        rank = (str(row["date_uploaded"] or ""), row["uid"])
+        if key not in latest or rank > latest[key]:
+            latest[key] = rank
+
+    summary = Counter()
+    view = []
+    for row in rows:
+        canceled = row["is_canceled"] == "Y"
+        expires = expiry(row)
+        expired = expires is not None and expires < row["today"]
+        key = reg_key(row)
+
+        summary["total"] += 1
+        summary["canceled"] += canceled
+        summary["expired"] += expired and not canceled
+
+        if hide_canceled and canceled:
+            continue
+        if hide_expired and expired:
+            continue
+        if hide_duplicates and not canceled and key and latest[key][1] != row["uid"]:
+            continue
+        view.append(row)
+
+    def top(field, limit=10):
+        counts = Counter((row[field] or "").strip() or "Unspecified" for row in view)
+        return [{"label": k, "count": v} for k, v in counts.most_common(limit)]
+
+    years = Counter(
+        str(row["date_uploaded"].year) for row in view if row["date_uploaded"]
+    )
+    months = Counter()
+    for row in view:
+        expires = expiry(row)
+        if expires and 0 <= (expires - row["today"]).days <= 365:
+            months[expires.strftime("%Y-%m")] += 1
+
+    return {
+        "summary": {
+            "total_records": summary["total"],
+            "in_current_view": len(view),
+            "unique_registrations": len(latest),
+            "duplicate_copies": sum(copies.values()) - len(copies),
+            "expired": summary["expired"],
+            "canceled": summary["canceled"],
+        },
+        "by_source": top("source"),
+        "by_classification": top("classification"),
+        "by_dosage_form": top("dosage_form"),
+        "by_country": top("country_of_origin"),
+        "uploads_per_year": [
+            {"label": k, "count": v} for k, v in sorted(years.items())
+        ],
+        "expiring_soon": [{"label": k, "count": v} for k, v in sorted(months.items())],
+    }

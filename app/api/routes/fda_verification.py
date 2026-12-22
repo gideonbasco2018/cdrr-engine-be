@@ -309,7 +309,7 @@ def get_drug_filters(
 
 # ==================== GET ALL DRUGS ====================
 @router.get("/drugs")
-async def get_all_drugs(
+def get_all_drugs(
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(100, ge=1, le=100, description="Items per page"),
     filters: dict = Depends(get_drug_filters),
@@ -342,7 +342,7 @@ async def get_all_drugs(
 # ==================== EXPORT DRUGS TO EXCEL ====================
 # ⚠️ IMPORTANT: This route MUST come BEFORE /drugs/{drug_id}
 @router.get("/drugs/export")
-async def export_drugs_to_excel(filters: dict = Depends(get_drug_filters)):
+def export_drugs_to_excel(filters: dict = Depends(get_drug_filters)):
     """
     Export all FDA drug registrations matching the active filters
     """
@@ -691,7 +691,7 @@ async def bulk_create_from_dtns(payload: BulkFromDTNsRequest):
 
 # ==================== ESERVICES DRUG PRODUCTS ====================
 @router.get("/eservices/drugs")
-async def get_eservices_drugs(
+def get_eservices_drugs(
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=100),
     ignore_format: bool = Query(True),
@@ -705,5 +705,136 @@ async def get_eservices_drugs(
 
 
 @router.get("/eservices/stats")
-async def get_eservices_stats(ignore_format: bool = Query(True)):
+def get_eservices_stats(ignore_format: bool = Query(True)):
     return {"status": "success", "data": crud.get_eservices_stats(ignore_format)}
+
+
+# ==================== EXPORT ESERVICES TO EXCEL ====================
+@router.get("/eservices/export")
+def export_eservices_drugs(
+    ignore_format: bool = Query(True),
+    filters: dict = Depends(get_drug_filters),
+):
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+    result = crud.get_eservices_drugs(
+        page=1, page_size=1_000_000, ignore_format=ignore_format, **filters
+    )
+    if not result["drugs"]:
+        raise HTTPException(status_code=404, detail="No data found to export")
+
+    columns = {
+        "registration_number": "registration_number",
+        "generic_name": "generic_name",
+        "brand_name": "brand_name",
+        "dosage_strength": "dosage_strength",
+        "dosage_form": "dosage_form",
+        "classification": "classification",
+        "packaging": "packaging",
+        "pharmacologic_category": "pharmacologic_category",
+        "manufacturer": "manufacturer",
+        "country_of_origin": "country_of_origin",
+        "trader": "trader",
+        "importer": "importer",
+        "distributor": "distributor",
+        "app_type": "app_type",
+        "prod_info": "prod_info",
+        "issuance_date": "issuance_date",
+        "expiry_date": "expiry_date",
+        "uploaded_by": "published_by",
+        "date_uploaded": "published_date",
+        "is_canceled": "is_canceled",
+        "date_modified": "date_modified",
+    }
+    rows = [
+        {
+            header: (
+                ILLEGAL_CHARACTERS_RE.sub("", drug[key])
+                if isinstance(drug[key], str)
+                else drug[key]
+            )
+            for key, header in columns.items()
+        }
+        for drug in result["drugs"]
+    ]
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        pd.DataFrame(rows).to_excel(writer, index=False, sheet_name="EServices")
+        worksheet = writer.sheets["EServices"]
+        for cell in worksheet[1]:
+            worksheet.column_dimensions[cell.column_letter].width = 25
+    output.seek(0)
+
+    filename = f"EServices_Export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+# ==================== COMBINED DRUGS ====================
+@router.get("/all/drugs")
+def get_combined_drugs(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=1, le=100),
+    ignore_format: bool = Query(True),
+    filters: dict = Depends(get_drug_filters),
+):
+    result = crud.get_combined_drugs(
+        page=page, page_size=page_size, ignore_format=ignore_format, **filters
+    )
+    drugs = result.pop("drugs")
+    return {"status": "success", "data": drugs, "pagination": result}
+
+
+@router.get("/all/export")
+def export_combined_drugs(
+    ignore_format: bool = Query(True),
+    filters: dict = Depends(get_drug_filters),
+):
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+    result = crud.get_combined_drugs(
+        page=1, page_size=1_000_000, ignore_format=ignore_format, **filters
+    )
+    if not result["drugs"]:
+        raise HTTPException(status_code=404, detail="No data found to export")
+
+    rows = [
+        {
+            key: (
+                ILLEGAL_CHARACTERS_RE.sub("", value)
+                if isinstance(value, str)
+                else value
+            )
+            for key, value in drug.items()
+            if key not in ("id", "uid")
+        }
+        for drug in result["drugs"]
+    ]
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        pd.DataFrame(rows).to_excel(writer, index=False, sheet_name="All Drugs")
+    output.seek(0)
+
+    filename = f"All_Drugs_Export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+# ==================== ANALYTICS ====================
+@router.get("/analytics")
+def get_drug_analytics(
+    source: str = Query("combined"),
+    hide_duplicates: bool = Query(True),
+    hide_canceled: bool = Query(True),
+    hide_expired: bool = Query(True),
+):
+    data = crud.get_drug_analytics(source, hide_duplicates, hide_canceled, hide_expired)
+    return {"status": "success", "data": data}
