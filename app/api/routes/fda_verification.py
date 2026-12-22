@@ -267,63 +267,58 @@ async def upload_excel(
         )
 
 
+def get_drug_filters(
+    search: Optional[str] = Query(None),
+    include_canceled: bool = Query(False),
+    expired_only: bool = Query(False),
+    duplicates_only: bool = Query(False),
+    hide_duplicates: bool = Query(False),
+    uploaded_by: Optional[str] = Query(None),
+    date_uploaded_from: Optional[date] = Query(None),
+    date_uploaded_to: Optional[date] = Query(None),
+    sort_by: Optional[str] = Query(None),
+    sort_order: str = Query("desc"),
+    column_filters: Optional[str] = Query(None),
+    hide_canceled: bool = Query(True),
+    hide_expired: bool = Query(False),
+) -> dict:
+    parsed = None
+    if column_filters:
+        try:
+            value = json.loads(column_filters)
+            parsed = value if isinstance(value, dict) else None
+        except json.JSONDecodeError:
+            parsed = None
+
+    return {
+        "search": search,
+        "include_canceled": include_canceled,
+        "expired_only": expired_only,
+        "duplicates_only": duplicates_only,
+        "hide_duplicates": hide_duplicates,
+        "uploaded_by": uploaded_by,
+        "date_uploaded_from": date_uploaded_from,
+        "date_uploaded_to": date_uploaded_to,
+        "sort_by": sort_by,
+        "sort_order": sort_order,
+        "column_filters": parsed,
+        "hide_canceled": hide_canceled,
+        "hide_expired": hide_expired,
+    }
+
+
 # ==================== GET ALL DRUGS ====================
 @router.get("/drugs")
 async def get_all_drugs(
     page: int = Query(1, ge=1, description="Page number"),
-    page_size: int = Query(10, ge=1, le=100, description="Items per page"),
-    search: Optional[str] = Query(
-        None, description="Search by registration number, generic name, or brand name"
-    ),
-    include_canceled: bool = Query(False, description="Include canceled records"),
-    expired_only: bool = Query(False, description="Show only expired records"),
-    duplicates_only: bool = Query(
-        False, description="Show only duplicate registration numbers"
-    ),
-    uploaded_today: bool = Query(False, description="Show only records uploaded today"),
-    uploaded_yesterday: bool = Query(
-        False, description="Show only records uploaded yesterday"
-    ),
-    uploaded_this_month: bool = Query(
-        False, description="Show only records uploaded this month"
-    ),
-    uploaded_by: Optional[str] = Query(None, description="Filter by uploader username"),
-    sort_by: Optional[str] = Query(None, description="Column key to sort by"),  # ✅ NEW
-    sort_order: str = Query("desc", description="'asc' or 'desc'"),  # ✅ NEW
-    column_filters: Optional[str] = Query(
-        None, description="JSON-encoded {column: value} map"
-    ),  # ✅ NEW
+    page_size: int = Query(100, ge=1, le=100, description="Items per page"),
+    filters: dict = Depends(get_drug_filters),
 ):
     """
-    Get all FDA drug registrations with pagination, search, sorting, and per-column filters
+    Get FDA drug registrations with pagination and filters
     """
     try:
-        parsed_filters = None
-        if column_filters:
-            try:
-                parsed = json.loads(column_filters)
-                if isinstance(parsed, dict):
-                    parsed_filters = parsed
-            except (json.JSONDecodeError, TypeError):
-                parsed_filters = (
-                    None  # ignore malformed filter payloads instead of erroring out
-                )
-
-        result = crud.get_all_drugs(
-            page=page,
-            page_size=page_size,
-            search=search,
-            include_canceled=include_canceled,
-            expired_only=expired_only,
-            duplicates_only=duplicates_only,
-            uploaded_today=uploaded_today,
-            uploaded_yesterday=uploaded_yesterday,
-            uploaded_this_month=uploaded_this_month,
-            uploaded_by=uploaded_by,
-            sort_by=sort_by,
-            sort_order=sort_order,
-            column_filters=parsed_filters,
-        )
+        result = crud.get_all_drugs(page=page, page_size=page_size, **filters)
 
         return {
             "status": "success",
@@ -347,18 +342,12 @@ async def get_all_drugs(
 # ==================== EXPORT DRUGS TO EXCEL ====================
 # ⚠️ IMPORTANT: This route MUST come BEFORE /drugs/{drug_id}
 @router.get("/drugs/export")
-async def export_drugs_to_excel(
-    search: Optional[str] = Query(
-        None, description="Search by registration number, generic name, or brand name"
-    ),
-    include_canceled: bool = Query(False, description="Include canceled records"),
-):
+async def export_drugs_to_excel(filters: dict = Depends(get_drug_filters)):
     """
-    Export all FDA drug registrations to Excel (no pagination limit)
+    Export all FDA drug registrations matching the active filters
     """
     try:
-        # Get ALL records (no pagination)
-        result = crud.export_all_drugs(search=search, include_canceled=include_canceled)
+        result = crud.export_all_drugs(**filters)
 
         drugs_data = result.get("drugs", [])
 
@@ -492,6 +481,11 @@ async def get_drug_by_id(drug_id: int):
         )
 
 
+@router.get("/drugs/{drug_id}/audit-logs")
+async def get_drug_audit_logs(drug_id: int):
+    return {"status": "success", "data": crud.get_drug_audit_logs(drug_id)}
+
+
 # ==================== VERIFY REGISTRATION NUMBER ====================
 @router.get("/verify/{registration_number}")
 async def verify_registration(registration_number: str):
@@ -541,7 +535,9 @@ class FdaVerificationUpdateRequest(BaseModel):
 # ==================== UPDATE REGISTRATION STATUS (NEW) ====================
 @router.put("/update-registration/{registration_id}")
 async def update_registration_verification(
-    registration_id: int, update_data: FdaVerificationUpdateRequest
+    registration_id: int,
+    update_data: FdaVerificationUpdateRequest,
+    current_user=Depends(get_current_active_user),
 ):
     """
     Updates a registration record by its primary key (id).
@@ -551,7 +547,9 @@ async def update_registration_verification(
     """
     try:
         result = crud.update_registration_status(
-            registration_id, update_data.model_dump(exclude_unset=True)
+            registration_id,
+            update_data.model_dump(exclude_unset=True),
+            current_user.username,
         )
 
         if not result["success"]:
@@ -572,12 +570,16 @@ async def update_registration_verification(
 
 # ==================== UPDATE DRUG ====================
 @router.put("/drugs/{drug_id}")
-async def update_drug(drug_id: int, update_data: dict):
+async def update_drug(
+    drug_id: int,
+    update_data: dict,
+    current_user=Depends(get_current_active_user),
+):
     """
     Update a drug registration
     """
     try:
-        result = crud.update_drug(drug_id, update_data)
+        result = crud.update_drug(drug_id, update_data, current_user.username)
 
         if not result["success"]:
             raise HTTPException(
@@ -595,17 +597,12 @@ async def update_drug(drug_id: int, update_data: dict):
 
 # ==================== CANCEL DRUG REGISTRATION ====================
 @router.put("/drugs/{drug_id}/cancel")
-async def cancel_drug(
-    drug_id: int,
-    canceled_by: str = Query(
-        ..., description="Username of user canceling the registration"
-    ),
-):
+async def cancel_drug(drug_id: int, current_user=Depends(get_current_active_user)):
     """
     Cancel a drug registration (sets is_canceled = 'Y')
     """
     try:
-        result = crud.cancel_drug(drug_id, canceled_by)
+        result = crud.cancel_drug(drug_id, current_user.username)
 
         if not result["success"]:
             raise HTTPException(
@@ -623,12 +620,12 @@ async def cancel_drug(
 
 # ==================== RESTORE CANCELED DRUG ====================
 @router.put("/drugs/{drug_id}/restore")
-async def restore_drug(drug_id: int):
+async def restore_drug(drug_id: int, current_user=Depends(get_current_active_user)):
     """
     Restore a canceled drug registration (sets is_canceled = 'N')
     """
     try:
-        result = crud.restore_drug(drug_id)
+        result = crud.restore_drug(drug_id, current_user.username)
 
         if not result["success"]:
             raise HTTPException(
@@ -690,3 +687,23 @@ async def bulk_create_from_dtns(payload: BulkFromDTNsRequest):
         raise HTTPException(
             status_code=500, detail=f"Failed to process DTN records: {str(e)}"
         )
+
+
+# ==================== ESERVICES DRUG PRODUCTS ====================
+@router.get("/eservices/drugs")
+async def get_eservices_drugs(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=1, le=100),
+    ignore_format: bool = Query(True),
+    filters: dict = Depends(get_drug_filters),
+):
+    result = crud.get_eservices_drugs(
+        page=page, page_size=page_size, ignore_format=ignore_format, **filters
+    )
+    drugs = result.pop("drugs")
+    return {"status": "success", "data": drugs, "pagination": result}
+
+
+@router.get("/eservices/stats")
+async def get_eservices_stats(ignore_format: bool = Query(True)):
+    return {"status": "success", "data": crud.get_eservices_stats(ignore_format)}

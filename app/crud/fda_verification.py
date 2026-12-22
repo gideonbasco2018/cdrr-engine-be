@@ -2,7 +2,7 @@
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 import os
-from datetime import datetime
+from datetime import datetime, date
 from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
 
@@ -163,187 +163,266 @@ SORTABLE_COLUMNS = {
 }
 
 
-def get_all_drugs(
-    page: int = 1,
-    page_size: int = 10,
+DRUG_SELECT = """
+    SELECT
+        id, reference_number, registration_number, generic_name, brand_name, dosage_strength,
+        dosage_form, classification, packaging, pharmacologic_category,
+        manufacturer, country_of_origin, trader, importer, distributor,
+        app_type, issuance_date, expiry_date, uploaded_by, date_uploaded,
+        is_canceled, canceled_by, date_canceled, date_modified
+    FROM cdrr_manual.fda_drug_registrations
+"""
+
+NOT_CANCELED = "(is_canceled IS NULL OR is_canceled = 'N')"
+
+
+def to_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return str(value)
+
+
+def write_audit_log(connection, drug_id, action, field, old, new, changed_by):
+    connection.execute(
+        text("""
+            INSERT INTO cdrr_manual.fda_drug_audit_logs
+                (drug_id, action, field_name, old_value, new_value, changed_by, changed_at)
+            VALUES
+                (:drug_id, :action, :field, :old, :new, :changed_by, NOW())
+        """),
+        {
+            "drug_id": drug_id,
+            "action": action,
+            "field": field,
+            "old": to_text(old),
+            "new": to_text(new),
+            "changed_by": changed_by,
+        },
+    )
+
+
+def lock_drug(connection, drug_id):
+    row = connection.execute(
+        text(
+            "SELECT * FROM cdrr_manual.fda_drug_registrations WHERE id = :id FOR UPDATE"
+        ),
+        {"id": drug_id},
+    ).fetchone()
+    return row._mapping if row else None
+
+
+def apply_changes(connection, drug_id, current, changes, changed_by) -> int:
+    changed = {
+        key: value
+        for key, value in changes.items()
+        if to_text(current.get(key)) != to_text(value)
+    }
+    if not changed:
+        return 0
+
+    set_clause = ", ".join(f"{key} = :{key}" for key in changed)
+    connection.execute(
+        text(
+            "UPDATE cdrr_manual.fda_drug_registrations "
+            f"SET {set_clause}, date_modified = NOW() WHERE id = :drug_id"
+        ),
+        {**changed, "drug_id": drug_id},
+    )
+    for key, value in changed.items():
+        write_audit_log(
+            connection, drug_id, "UPDATE", key, current.get(key), value, changed_by
+        )
+    return len(changed)
+
+
+def get_drug_audit_logs(drug_id: int) -> List[Dict[str, Any]]:
+    engine = get_fda_db_engine()
+    try:
+        with engine.connect() as connection:
+            result = connection.execute(
+                text("""
+                    SELECT id, action, field_name, old_value, new_value, changed_by, changed_at
+                    FROM cdrr_manual.fda_drug_audit_logs
+                    WHERE drug_id = :drug_id
+                    ORDER BY changed_at DESC, id DESC
+                """),
+                {"drug_id": drug_id},
+            )
+            logs = [dict(row._mapping) for row in result]
+            for log in logs:
+                log["changed_at"] = log["changed_at"].isoformat()
+            return logs
+    finally:
+        engine.dispose()
+
+
+def serialize_drug(row) -> Dict[str, Any]:
+    drug = dict(row._mapping)
+    for key in (
+        "issuance_date",
+        "expiry_date",
+        "date_uploaded",
+        "date_canceled",
+        "date_modified",
+    ):
+        drug[key] = drug[key].isoformat() if drug[key] else None
+    drug["is_canceled"] = drug["is_canceled"] or "N"
+    return drug
+
+
+def build_drug_filters(
     search: Optional[str] = None,
     include_canceled: bool = False,
     expired_only: bool = False,
     duplicates_only: bool = False,
-    uploaded_today: bool = False,
-    uploaded_yesterday: bool = False,
-    uploaded_this_month: bool = False,
+    hide_duplicates: bool = False,
     uploaded_by: Optional[str] = None,
-    sort_by: Optional[str] = None,  # ✅ NEW
-    sort_order: str = "desc",  # ✅ NEW
-    column_filters: Optional[Dict[str, str]] = None,  # ✅ NEW
+    date_uploaded_from=None,
+    date_uploaded_to=None,
+    column_filters: Optional[Dict[str, str]] = None,
+    hide_canceled: bool = True,
+    hide_expired: bool = False,
+):
+    conditions = []
+    params = {}
+
+    if duplicates_only:
+        conditions.append(f"""
+            {NOT_CANCELED}
+            AND registration_number IS NOT NULL
+            AND registration_number != ''
+            AND registration_number IN (
+                SELECT registration_number
+                FROM cdrr_manual.fda_drug_registrations
+                WHERE {NOT_CANCELED}
+                  AND registration_number IS NOT NULL
+                  AND registration_number != ''
+                GROUP BY registration_number
+                HAVING COUNT(*) >= 2
+            )
+        """)
+    else:
+        # include_canceled is sent only by the Canceled tab
+        if include_canceled:
+            conditions.append("is_canceled = 'Y'")
+        elif hide_canceled:
+            conditions.append(NOT_CANCELED)
+
+        if expired_only:
+            conditions.append("expiry_date < CURDATE()")
+        elif hide_expired:
+            conditions.append("(expiry_date IS NULL OR expiry_date >= CURDATE())")
+
+        if hide_duplicates:
+            conditions.append(f"""
+                (
+                    is_canceled = 'Y'
+                    OR registration_number IS NULL
+                    OR TRIM(registration_number) IN ('', 'N/A')
+                    OR id IN (
+                        SELECT latest_id FROM (
+                            SELECT
+                                CAST(
+                                    SUBSTRING_INDEX(
+                                        GROUP_CONCAT(id ORDER BY date_uploaded DESC, id DESC),
+                                        ',', 1
+                                    ) AS UNSIGNED
+                                ) AS latest_id
+                            FROM cdrr_manual.fda_drug_registrations
+                            WHERE {NOT_CANCELED}
+                              AND registration_number IS NOT NULL
+                              AND TRIM(registration_number) NOT IN ('', 'N/A')
+                            GROUP BY TRIM(registration_number)
+                        ) AS latest
+                    )
+                )
+            """)
+
+    if uploaded_by:
+        conditions.append("uploaded_by = :uploaded_by")
+        params["uploaded_by"] = uploaded_by
+
+    if date_uploaded_from:
+        conditions.append("date_uploaded >= :date_uploaded_from")
+        params["date_uploaded_from"] = date_uploaded_from
+
+    if date_uploaded_to:
+        conditions.append("date_uploaded < DATE_ADD(:date_uploaded_to, INTERVAL 1 DAY)")
+        params["date_uploaded_to"] = date_uploaded_to
+
+    if search:
+        conditions.append("""
+            (registration_number LIKE :search
+            OR reference_number LIKE :search
+            OR generic_name LIKE :search
+            OR brand_name LIKE :search)
+        """)
+        params["search"] = f"%{search}%"
+
+    date_ranges = {
+        "issuance_date_from": "issuance_date >=",
+        "issuance_date_to": "issuance_date <=",
+        "expiry_date_from": "expiry_date >=",
+        "expiry_date_to": "expiry_date <=",
+    }
+
+    for idx, (col, value) in enumerate((column_filters or {}).items()):
+        if value in (None, ""):
+            continue
+
+        name = f"colf_{idx}"
+        if col in date_ranges:
+            conditions.append(f"{date_ranges[col]} :{name}")
+            params[name] = value
+        elif col in SORTABLE_COLUMNS:
+            conditions.append(f"{col} LIKE :{name}")
+            params[name] = f"%{value}%"
+
+    return " AND ".join(conditions) or "1=1", params
+
+
+def build_order_clause(sort_by: Optional[str], sort_order: str) -> str:
+    if sort_by in SORTABLE_COLUMNS:
+        direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+        return f"{sort_by} {direction}, id {direction}"
+    return "date_modified DESC, id DESC"
+
+
+def get_all_drugs(
+    page: int = 1,
+    page_size: int = 100,
+    sort_by: Optional[str] = None,
+    sort_order: str = "desc",
+    **filters,
 ) -> Dict[str, Any]:
-    """
-    Get all drug registrations with pagination, search, per-column filters, and sorting
-    """
     engine = get_fda_db_engine()
 
     try:
         with engine.connect() as connection:
-            where_conditions = []
-            params = {}
+            where_clause, params = build_drug_filters(**filters)
 
-            if duplicates_only:
-                where_conditions.append("""
-                    (is_canceled IS NULL OR is_canceled = 'N')
-                    AND registration_number IS NOT NULL
-                    AND registration_number != ''
-                    AND registration_number IN (
-                        SELECT registration_number
-                        FROM cdrr_manual.fda_drug_registrations
-                        WHERE (is_canceled IS NULL OR is_canceled = 'N')
-                          AND registration_number IS NOT NULL
-                          AND registration_number != ''
-                        GROUP BY registration_number
-                        HAVING COUNT(*) >= 2
-                    )
-                """)
-            else:
-                if not include_canceled:
-                    where_conditions.append(
-                        "(is_canceled IS NULL OR is_canceled = 'N')"
-                    )
+            total = connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM cdrr_manual.fda_drug_registrations "
+                    f"WHERE {where_clause}"
+                ),
+                params,
+            ).scalar()
 
-                if expired_only:
-                    where_conditions.append("expiry_date < CURDATE()")
-
-                if uploaded_today:
-                    where_conditions.append("DATE(date_uploaded) = CURDATE()")
-
-                if uploaded_yesterday:
-                    where_conditions.append(
-                        "DATE(date_uploaded) = DATE_SUB(CURDATE(), INTERVAL 1 DAY)"
-                    )
-
-                if uploaded_this_month:
-                    where_conditions.append("""
-                        MONTH(date_uploaded) = MONTH(CURDATE())
-                        AND YEAR(date_uploaded) = YEAR(CURDATE())
-                    """)
-
-            if uploaded_by:
-                where_conditions.append("uploaded_by = :uploaded_by")
-                params["uploaded_by"] = uploaded_by
-
-            if search:
-                where_conditions.append("""
-                    (registration_number LIKE :search 
-                    OR reference_number LIKE :search
-                    OR generic_name LIKE :search 
-                    OR brand_name LIKE :search)
-                """)
-                params["search"] = f"%{search}%"
-
-            # ✅ UPDATED — per-column filters, kasama na ang date range (issuance_date/expiry_date)
-            DATE_RANGE_COLUMNS = {"issuance_date", "expiry_date"}
-
-            if column_filters:
-                idx = 0
-                for col, value in column_filters.items():
-                    if value in (None, ""):
-                        continue
-
-                    # Check muna kung date range filter (may _from/_to suffix)
-                    matched_range = False
-                    for date_col in DATE_RANGE_COLUMNS:
-                        if col == f"{date_col}_from":
-                            param_name = f"colf_{idx}"
-                            where_conditions.append(f"{date_col} >= :{param_name}")
-                            params[param_name] = value
-                            idx += 1
-                            matched_range = True
-                            break
-                        elif col == f"{date_col}_to":
-                            param_name = f"colf_{idx}"
-                            where_conditions.append(f"{date_col} <= :{param_name}")
-                            params[param_name] = value
-                            idx += 1
-                            matched_range = True
-                            break
-
-                    if matched_range:
-                        continue
-
-                    # Regular text filter (LIKE match) para sa ibang whitelisted columns
-                    if col in SORTABLE_COLUMNS:
-                        param_name = f"colf_{idx}"
-                        where_conditions.append(f"{col} LIKE :{param_name}")
-                        params[param_name] = f"%{value}%"
-                        idx += 1
-
-            where_clause = " AND ".join(where_conditions) if where_conditions else "1=1"
-
-            # Get total count
-            count_query = text(f"""
-                SELECT COUNT(*) as total
-                FROM cdrr_manual.fda_drug_registrations
-                WHERE {where_clause}
-            """)
-            total_result = connection.execute(count_query, params)
-            total = total_result.fetchone()[0]
-
-            offset = (page - 1) * page_size
             params["limit"] = page_size
-            params["offset"] = offset
+            params["offset"] = (page - 1) * page_size
 
-            # ✅ NEW — safe, whitelisted ORDER BY
-            if sort_by and sort_by in SORTABLE_COLUMNS:
-                direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
-                order_clause = f"{sort_by} {direction}, id {direction}"
-            else:
-                order_clause = "date_modified DESC, id DESC"
-
-            data_query = text(f"""
-                SELECT 
-                    id, reference_number, registration_number, generic_name, brand_name, dosage_strength,
-                    dosage_form, classification, packaging, pharmacologic_category,
-                    manufacturer, country_of_origin, trader, importer, distributor,
-                    app_type, issuance_date, expiry_date, uploaded_by, date_uploaded,
-                    is_canceled, canceled_by, date_canceled, date_modified
-                FROM cdrr_manual.fda_drug_registrations
-                WHERE {where_clause}
-                ORDER BY {order_clause}
-                LIMIT :limit OFFSET :offset
-            """)
-
-            result = connection.execute(data_query, params)
-
-            drugs = []
-            for row in result:
-                drugs.append(
-                    {
-                        "id": row[0],
-                        "reference_number": row[1],
-                        "registration_number": row[2],
-                        "generic_name": row[3],
-                        "brand_name": row[4],
-                        "dosage_strength": row[5],
-                        "dosage_form": row[6],
-                        "classification": row[7],
-                        "packaging": row[8],
-                        "pharmacologic_category": row[9],
-                        "manufacturer": row[10],
-                        "country_of_origin": row[11],
-                        "trader": row[12],
-                        "importer": row[13],
-                        "distributor": row[14],
-                        "app_type": row[15],
-                        "issuance_date": row[16].isoformat() if row[16] else None,
-                        "expiry_date": row[17].isoformat() if row[17] else None,
-                        "uploaded_by": row[18],
-                        "date_uploaded": row[19].isoformat() if row[19] else None,
-                        "is_canceled": row[20] if row[20] else "N",
-                        "canceled_by": row[21],
-                        "date_canceled": row[22].isoformat() if row[22] else None,
-                        "date_modified": row[23].isoformat() if row[23] else None,
-                    }
-                )
-
+            result = connection.execute(
+                text(
+                    f"{DRUG_SELECT} WHERE {where_clause} "
+                    f"ORDER BY {build_order_clause(sort_by, sort_order)} "
+                    "LIMIT :limit OFFSET :offset"
+                ),
+                params,
+            )
+            drugs = [serialize_drug(row) for row in result]
             total_pages = (total + page_size - 1) // page_size
 
             return {
@@ -376,7 +455,7 @@ def get_drug_by_id(drug_id: int) -> Optional[Dict[str, Any]]:
                     app_type, issuance_date, expiry_date, uploaded_by, date_uploaded,
                     is_canceled, canceled_by, date_canceled, date_modified
                 FROM fda_drug_registrations
-                WHERE id = :drug_id AND (is_canceled IS NULL OR is_canceled = 'N')
+                WHERE id = :drug_id
             """)
 
             result = connection.execute(query, {"drug_id": drug_id})
@@ -476,18 +555,9 @@ def verify_registration(registration_number: str) -> Dict[str, Any]:
 
 # ==================== VERIFY REGISTRATION STATUS (NEW) ====================
 def update_registration_status(
-    registration_id: int, update_data: Dict[str, Any]
+    registration_id: int, update_data: Dict[str, Any], changed_by: str
 ) -> Dict[str, Any]:
-    """
-    Updates a registration record by its primary key (id).
-    Allowed fields: reference_number, registration_number, is_canceled,
-    canceled_by, issuance_date, expiry_date, date_created.
-    date_modified is refreshed automatically on every update.
-    All fields are optional — only the ones sent get updated.
-    """
-    engine = get_fda_db_engine()
-
-    ALLOWED_FIELDS = {
+    allowed = {
         "reference_number",
         "registration_number",
         "is_canceled",
@@ -496,272 +566,136 @@ def update_registration_status(
         "expiry_date",
         "date_created",
     }
+    changes = {k: v for k, v in update_data.items() if k in allowed and v is not None}
+    if not changes:
+        return {"success": False, "error": "No valid fields to update"}
 
+    engine = get_fda_db_engine()
     try:
         with engine.connect() as connection:
-            check_query = text("""
-                SELECT id FROM fda_drug_registrations
-                WHERE id = :registration_id
-            """)
-            result = connection.execute(
-                check_query, {"registration_id": registration_id}
-            )
-
-            if not result.fetchone():
+            current = lock_drug(connection, registration_id)
+            if not current:
                 return {"success": False, "error": "Registration not found"}
 
-            set_clauses = []
-            params = {"registration_id": registration_id}
-
-            for key, value in update_data.items():
-                if key in ALLOWED_FIELDS and value is not None:
-                    set_clauses.append(f"{key} = :{key}")
-                    params[key] = value
-
-            if not set_clauses:
-                return {"success": False, "error": "No valid fields to update"}
-
-            set_clauses.append("date_modified = NOW()")
-
-            update_query = text(f"""
-                UPDATE fda_drug_registrations
-                SET {', '.join(set_clauses)}
-                WHERE id = :registration_id
-            """)
-
-            connection.execute(update_query, params)
+            apply_changes(connection, registration_id, current, changes, changed_by)
             connection.commit()
-
             return {"success": True, "message": "Registration updated successfully"}
-
     except Exception as e:
         return {"success": False, "error": str(e)}
-
     finally:
         engine.dispose()
 
 
 # ==================== UPDATE ====================
-def update_drug(drug_id: int, update_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Update a drug registration
-    """
-    engine = get_fda_db_engine()
+def update_drug(
+    drug_id: int, update_data: Dict[str, Any], changed_by: str
+) -> Dict[str, Any]:
+    editable = SORTABLE_COLUMNS - {"id", "uploaded_by", "date_uploaded"}
+    changes = {k: v for k, v in update_data.items() if k in editable and v is not None}
+    if not changes:
+        return {"success": False, "error": "No data to update"}
 
+    engine = get_fda_db_engine()
     try:
         with engine.connect() as connection:
-            # Check if exists
-            check_query = text("""
-                SELECT id FROM fda_drug_registrations
-                WHERE id = :drug_id AND (is_canceled IS NULL OR is_canceled = 'N')
-            """)
-            result = connection.execute(check_query, {"drug_id": drug_id})
-
-            if not result.fetchone():
+            current = lock_drug(connection, drug_id)
+            if not current or current["is_canceled"] == "Y":
                 return {"success": False, "error": "Drug not found"}
 
-            # Build update query dynamically
-            set_clauses = []
-            params = {"drug_id": drug_id}
-
-            for key, value in update_data.items():
-                if value is not None:
-                    set_clauses.append(f"{key} = :{key}")
-                    params[key] = value
-
-            if not set_clauses:
-                return {"success": False, "error": "No data to update"}
-
-            # Always update date_modified
-            set_clauses.append("date_modified = NOW()")
-
-            update_query = text(f"""
-                UPDATE fda_drug_registrations
-                SET {', '.join(set_clauses)}
-                WHERE id = :drug_id
-            """)
-
-            connection.execute(update_query, params)
+            apply_changes(connection, drug_id, current, changes, changed_by)
             connection.commit()
-
             return {"success": True, "message": "Drug updated successfully"}
-
     except Exception as e:
         return {"success": False, "error": str(e)}
-
     finally:
         engine.dispose()
 
 
 # ==================== CANCEL / RESTORE ====================
 def cancel_drug(drug_id: int, canceled_by: str) -> Dict[str, Any]:
-    """
-    Cancel a drug registration (set is_canceled = 'Y')
-    """
     engine = get_fda_db_engine()
-
     try:
         with engine.connect() as connection:
-            # Check if exists and not already canceled
-            check_query = text("""
-                SELECT id, is_canceled FROM fda_drug_registrations
-                WHERE id = :drug_id
-            """)
-            result = connection.execute(check_query, {"drug_id": drug_id})
-            row = result.fetchone()
-
-            if not row:
+            current = lock_drug(connection, drug_id)
+            if not current:
                 return {"success": False, "error": "Drug not found"}
-
-            if row[1] == "Y":
+            if current["is_canceled"] == "Y":
                 return {"success": False, "error": "Drug is already canceled"}
 
-            # Cancel the drug
-            cancel_query = text("""
-                UPDATE fda_drug_registrations
-                SET is_canceled = 'Y',
-                    canceled_by = :canceled_by,
-                    date_canceled = NOW(),
-                    date_modified = NOW()
-                WHERE id = :drug_id
-            """)
             connection.execute(
-                cancel_query, {"drug_id": drug_id, "canceled_by": canceled_by}
+                text("""
+                    UPDATE cdrr_manual.fda_drug_registrations
+                    SET is_canceled = 'Y', canceled_by = :user,
+                        date_canceled = NOW(), date_modified = NOW()
+                    WHERE id = :id
+                """),
+                {"id": drug_id, "user": canceled_by},
+            )
+            write_audit_log(
+                connection, drug_id, "CANCEL", "is_canceled", "N", "Y", canceled_by
             )
             connection.commit()
-
             return {
                 "success": True,
                 "message": "Drug registration canceled successfully",
             }
-
     except Exception as e:
         return {"success": False, "error": str(e)}
-
     finally:
         engine.dispose()
 
 
-def restore_drug(drug_id: int) -> Dict[str, Any]:
-    """
-    Restore a canceled drug registration (set is_canceled = 'N')
-    """
+def restore_drug(drug_id: int, restored_by: str) -> Dict[str, Any]:
     engine = get_fda_db_engine()
-
     try:
         with engine.connect() as connection:
-            # Check if exists and is canceled
-            check_query = text("""
-                SELECT id, is_canceled FROM fda_drug_registrations
-                WHERE id = :drug_id
-            """)
-            result = connection.execute(check_query, {"drug_id": drug_id})
-            row = result.fetchone()
-
-            if not row:
+            current = lock_drug(connection, drug_id)
+            if not current:
                 return {"success": False, "error": "Drug not found"}
-
-            if row[1] != "Y":
+            if current["is_canceled"] != "Y":
                 return {"success": False, "error": "Drug is not canceled"}
 
-            # Restore the drug
-            restore_query = text("""
-                UPDATE fda_drug_registrations
-                SET is_canceled = 'N',
-                    canceled_by = NULL,
-                    date_canceled = NULL,
-                    date_modified = NOW()
-                WHERE id = :drug_id
-            """)
-            connection.execute(restore_query, {"drug_id": drug_id})
+            connection.execute(
+                text("""
+                    UPDATE cdrr_manual.fda_drug_registrations
+                    SET is_canceled = 'N', canceled_by = NULL,
+                        date_canceled = NULL, date_modified = NOW()
+                    WHERE id = :id
+                """),
+                {"id": drug_id},
+            )
+            write_audit_log(
+                connection, drug_id, "RESTORE", "is_canceled", "Y", "N", restored_by
+            )
             connection.commit()
-
             return {
                 "success": True,
                 "message": "Drug registration restored successfully",
             }
-
     except Exception as e:
         return {"success": False, "error": str(e)}
-
     finally:
         engine.dispose()
 
 
 # ==================== EXPORT ====================
 def export_all_drugs(
-    search: Optional[str] = None, include_canceled: bool = False
+    sort_by: Optional[str] = None, sort_order: str = "desc", **filters
 ) -> Dict[str, Any]:
-    """
-    Get ALL drug registrations for export (no pagination limit)
-    """
     engine = get_fda_db_engine()
 
     try:
         with engine.connect() as connection:
-            # Build WHERE clause
-            where_conditions = []
-            params = {}
+            where_clause, params = build_drug_filters(**filters)
 
-            if not include_canceled:
-                where_conditions.append("(is_canceled IS NULL OR is_canceled = 'N')")
-
-            if search:
-                where_conditions.append("""
-                    (registration_number LIKE :search 
-                    OR reference_number LIKE :search
-                    OR generic_name LIKE :search 
-                    OR brand_name LIKE :search)
-                """)
-                params["search"] = f"%{search}%"
-
-            where_clause = " AND ".join(where_conditions) if where_conditions else "1=1"
-
-            # Get ALL data (no LIMIT)
-            data_query = text(f"""
-                SELECT 
-                    id, reference_number, registration_number, generic_name, brand_name, dosage_strength,
-                    dosage_form, classification, packaging, pharmacologic_category,
-                    manufacturer, country_of_origin, trader, importer, distributor,
-                    app_type, issuance_date, expiry_date, uploaded_by, date_uploaded,
-                    is_canceled, canceled_by, date_canceled, date_modified
-                FROM fda_drug_registrations
-                WHERE {where_clause}
-                ORDER BY date_modified DESC, id DESC
-            """)
-
-            result = connection.execute(data_query, params)
-
-            drugs = []
-            for row in result:
-                drugs.append(
-                    {
-                        "id": row[0],
-                        "reference_number": row[1],
-                        "registration_number": row[2],
-                        "generic_name": row[3],
-                        "brand_name": row[4],
-                        "dosage_strength": row[5],
-                        "dosage_form": row[6],
-                        "classification": row[7],
-                        "packaging": row[8],
-                        "pharmacologic_category": row[9],
-                        "manufacturer": row[10],
-                        "country_of_origin": row[11],
-                        "trader": row[12],
-                        "importer": row[13],
-                        "distributor": row[14],
-                        "app_type": row[15],
-                        "issuance_date": row[16].isoformat() if row[16] else None,
-                        "expiry_date": row[17].isoformat() if row[17] else None,
-                        "uploaded_by": row[18],
-                        "date_uploaded": row[19].isoformat() if row[19] else None,
-                        "is_canceled": row[20] if row[20] else "N",
-                        "canceled_by": row[21],
-                        "date_canceled": row[22].isoformat() if row[22] else None,
-                        "date_modified": row[23].isoformat() if row[23] else None,
-                    }
-                )
+            result = connection.execute(
+                text(
+                    f"{DRUG_SELECT} WHERE {where_clause} "
+                    f"ORDER BY {build_order_clause(sort_by, sort_order)}"
+                ),
+                params,
+            )
+            drugs = [serialize_drug(row) for row in result]
 
             return {"drugs": drugs, "total": len(drugs)}
 
@@ -987,3 +921,218 @@ def bulk_create_drugs_from_dtns(
     finally:
         local_db.close()
         fda_engine.dispose()
+
+
+# ==================== ESERVICES (drug_products) ====================
+ESERVICES_COLUMNS = {
+    **{
+        name: name
+        for name in (
+            "registration_number",
+            "generic_name",
+            "brand_name",
+            "dosage_strength",
+            "dosage_form",
+            "classification",
+            "packaging",
+            "pharmacologic_category",
+            "manufacturer",
+            "country_of_origin",
+            "trader",
+            "importer",
+            "distributor",
+            "app_type",
+            "prod_info",
+            "issuance_date",
+            "expiry_date",
+        )
+    },
+    "id": "drug_ID",
+    "uploaded_by": "published_by",
+    "date_uploaded": "published_date",
+}
+
+
+def get_eservices_drugs(
+    page: int = 1,
+    page_size: int = 100,
+    search: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    sort_order: str = "desc",
+    uploaded_by: Optional[str] = None,
+    date_uploaded_from=None,
+    date_uploaded_to=None,
+    column_filters: Optional[Dict[str, str]] = None,
+    hide_duplicates: bool = False,
+    hide_canceled: bool = False,
+    hide_expired: bool = False,
+    include_canceled: bool = False,
+    expired_only: bool = False,
+    duplicates_only: bool = False,
+    ignore_format: bool = True,
+    **_,
+) -> Dict[str, Any]:
+    conditions = ["1=1"]
+    params = {}
+
+    if include_canceled:
+        conditions.append("is_canceled = 'Y'")
+    elif hide_canceled:
+        conditions.append(NOT_CANCELED)
+    if expired_only:
+        conditions.append("expiry_date < CURDATE()")
+    if duplicates_only:
+        conditions.append(f"""
+            {NOT_CANCELED}
+            AND {eservices_key(ignore_format)} IN ({eservices_duplicates(ignore_format)})
+        """)
+    if hide_expired:
+        conditions.append("(expiry_date IS NULL OR expiry_date >= CURDATE())")
+    if hide_duplicates:
+        conditions.append(f"""
+            (
+                is_canceled = 'Y'
+                OR TRIM(registration_number) IN ('', 'N/A')
+                OR drug_ID IN (
+                    SELECT latest_id FROM (
+                        SELECT
+                            CAST(
+                                SUBSTRING_INDEX(
+                                    GROUP_CONCAT(drug_ID ORDER BY published_date DESC, drug_ID DESC),
+                                    ',', 1
+                                ) AS UNSIGNED
+                            ) AS latest_id
+                        FROM cdrr_manual.drug_products
+                        WHERE {NOT_CANCELED}
+                          AND TRIM(registration_number) NOT IN ('', 'N/A')
+                        GROUP BY {ESERVICES_REG_KEY}
+                    ) AS latest
+                )
+            )
+        """)
+
+    if search:
+        conditions.append(
+            "(registration_number LIKE :search OR generic_name LIKE :search "
+            "OR brand_name LIKE :search)"
+        )
+        params["search"] = f"%{search}%"
+    if uploaded_by:
+        conditions.append("published_by = :uploaded_by")
+        params["uploaded_by"] = uploaded_by
+    if date_uploaded_from:
+        conditions.append("published_date >= :published_from")
+        params["published_from"] = date_uploaded_from
+    if date_uploaded_to:
+        conditions.append("published_date < DATE_ADD(:published_to, INTERVAL 1 DAY)")
+        params["published_to"] = date_uploaded_to
+
+    for idx, (key, value) in enumerate((column_filters or {}).items()):
+        if value in (None, ""):
+            continue
+        name = f"colf_{idx}"
+        column, _sep, bound = key.rpartition("_")
+        if column in ("issuance_date", "expiry_date") and bound in ("from", "to"):
+            operator = ">=" if bound == "from" else "<="
+            conditions.append(f"{column} {operator} :{name}")
+            params[name] = value
+        elif key in ESERVICES_COLUMNS:
+            conditions.append(f"{ESERVICES_COLUMNS[key]} LIKE :{name}")
+            params[name] = f"%{value}%"
+
+    where = " AND ".join(conditions)
+    default_order = (
+        eservices_key(ignore_format) if duplicates_only else "published_date"
+    )
+    order_column = ESERVICES_COLUMNS.get(sort_by, default_order)
+    direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+
+    engine = get_fda_db_engine()
+    try:
+        with engine.connect() as connection:
+            total = connection.execute(
+                text(f"SELECT COUNT(*) FROM cdrr_manual.drug_products WHERE {where}"),
+                params,
+            ).scalar()
+
+            result = connection.execute(
+                text(f"""
+                    SELECT
+                        drug_ID AS id, NULL AS reference_number, registration_number,
+                        generic_name, brand_name, dosage_strength, dosage_form,
+                        classification, packaging, pharmacologic_category, manufacturer,
+                        country_of_origin, trader, importer, distributor, app_type,
+                        prod_info, issuance_date, expiry_date,
+                        published_by AS uploaded_by, published_date AS date_uploaded,
+                        is_canceled, NULL AS date_canceled, date_modified
+                    FROM cdrr_manual.drug_products
+                    WHERE {where}
+                    ORDER BY {order_column} {direction}, drug_ID {direction}
+                    LIMIT :limit OFFSET :offset
+                """),
+                {**params, "limit": page_size, "offset": (page - 1) * page_size},
+            )
+            drugs = [serialize_drug(row) for row in result]
+
+        total_pages = (total + page_size - 1) // page_size
+        return {
+            "drugs": drugs,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "has_next": page < total_pages,
+            "has_prev": page > 1,
+        }
+    finally:
+        engine.dispose()
+
+
+ESERVICES_REG_KEY = "REPLACE(REPLACE(registration_number, ' ', ''), '-', '')"
+
+
+def eservices_key(ignore_format: bool) -> str:
+    return ESERVICES_REG_KEY if ignore_format else "TRIM(registration_number)"
+
+
+def eservices_duplicates(ignore_format: bool) -> str:
+    return f"""
+        SELECT reg_no FROM (
+            SELECT {eservices_key(ignore_format)} AS reg_no
+            FROM cdrr_manual.drug_products
+            WHERE {NOT_CANCELED}
+              AND TRIM(registration_number) NOT IN ('', 'N/A')
+            GROUP BY reg_no
+            HAVING COUNT(*) >= 2
+        ) AS duplicate_numbers
+    """
+
+
+def get_eservices_stats(ignore_format: bool = True) -> Dict[str, int]:
+    engine = get_fda_db_engine()
+    try:
+        with engine.connect() as connection:
+            row = connection.execute(text(f"""
+                    SELECT
+                        (
+                            SELECT COALESCE(SUM(total), 0) FROM (
+                                SELECT COUNT(*) AS total
+                                FROM cdrr_manual.drug_products
+                                WHERE {NOT_CANCELED}
+                                  AND TRIM(registration_number) NOT IN ('', 'N/A')
+                                  GROUP BY {eservices_key(ignore_format)}
+                                HAVING COUNT(*) >= 2
+                            ) AS grouped
+                        ) AS duplicates,
+                        (
+                            SELECT COUNT(*) FROM cdrr_manual.drug_products
+                            WHERE {NOT_CANCELED} AND expiry_date < CURDATE()
+                        ) AS expired,
+                        (
+                            SELECT COUNT(*) FROM cdrr_manual.drug_products
+                            WHERE is_canceled = 'Y'
+                        ) AS canceled
+                """)).fetchone()
+            return {key: int(value) for key, value in row._mapping.items()}
+    finally:
+        engine.dispose()
