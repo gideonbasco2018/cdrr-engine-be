@@ -223,6 +223,10 @@ class GMPReassignRequest(BaseModel):
 # ─────────────────────────────────────────────────────────────────────────────
 # Reroute request body
 # ─────────────────────────────────────────────────────────────────────────────
+class GMPUndeckRequest(BaseModel):
+    reason: str
+
+
 class GMPRerouteRequest(BaseModel):
     reroute_from_step: str
     reroute_target_step: str
@@ -540,6 +544,9 @@ class GMPRecordResponse(GMPRecordBase):
     # Non-deleted documents uploaded for this record's DTN — set per page in
     # get_gmp_records for the Queue's "Documents" column; 0 elsewhere.
     document_count: int = 0
+    # True when the open Decking task came from a re-route, so the Queue row
+    # menu can offer "Undeck" — set per page in get_gmp_records; False elsewhere.
+    can_undeck: bool = False
     model_config = ConfigDict(from_attributes=True)
 
 

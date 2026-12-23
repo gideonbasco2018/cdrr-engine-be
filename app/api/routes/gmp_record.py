@@ -15,7 +15,7 @@ from app.schemas.gmp_record import (
     GMPApplicationLogUpdate, GMPReassignRequest, GMPRerouteRequest,
     GMPAddIssuanceRequest, GMPIssuanceFieldsUpdate, GMPReopenRequest,
     GMPResolveOrCreateByDtnRequest, GMPResolveOrCreateByDtnResponse,
-    GMPLogRemarkUpdate,
+    GMPLogRemarkUpdate, GMPUndeckRequest,
 )
 from app.crud import gmp_record as crud
 from app.crud import gmp_logs
@@ -1410,6 +1410,51 @@ def reroute_step(
         )
     _queue_worksheet_access_removal(background_tasks, db, record_id)
     return new_log
+
+
+# ── Undeck ────────────────────────────────────────────────────────────────────
+# Same groups as the Undeck item on the Queue screen (GMPQueuePage.jsx).
+UNDECK_ALLOWED_GROUPS = {"fgmp decker", "lrd chief admin", "it"}
+
+
+@router.post("/{record_id}/undeck", response_model=GMPApplicationLogResponse)
+def undeck_application(
+    record_id: int,
+    req: GMPUndeckRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Send an application back to "not yet decked". Only for an application
+    that was returned / re-routed to Decking, and only for FGMP Decker,
+    LRD Chief Admin and IT. A reason is required."""
+    mine = {(g.name or "").strip().lower() for g in (current_user.groups or [])}
+    if not (mine & UNDECK_ALLOWED_GROUPS):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only FGMP Decker, LRD Chief Admin or IT can undeck an application.",
+        )
+    reason = (req.reason or "").strip()
+    if not reason:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A reason is required to undeck an application.",
+        )
+    try:
+        log = gmp_logs.undeck(
+            db, record_id, reason,
+            undecked_by_user_name=getattr(current_user, "username", None),
+            undecked_by_user_id=getattr(current_user, "id", None),
+        )
+    except gmp_logs.UndeckNotAllowedError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    if not log:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No open Decking task found on record {record_id}.",
+        )
+    _queue_worksheet_access_removal(background_tasks, db, record_id)
+    return log
 
 
 # ── Excel upload ──────────────────────────────────────────────────────────────

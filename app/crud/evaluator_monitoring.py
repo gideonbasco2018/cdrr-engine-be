@@ -563,6 +563,7 @@ def _parts(db: Session, S, role: str, user_id: int) -> SimpleNamespace:
                 func.max(L.accomplished_date).label("deck"),
             )
             .filter(L.application_step.ilike(S.decking_pattern), fk.in_(mine))
+            .filter(or_(L.action_type.is_(None), L.action_type != "UNDECK"))
             .group_by(fk)
             .subquery()
         )

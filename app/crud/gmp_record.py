@@ -3,7 +3,7 @@
 import re
 import uuid
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, desc, or_, and_, case, cast, String
+from sqlalchemy import func, desc, or_, and_, case, cast, String, select
 from typing import Optional, List, Tuple, Dict
 from datetime import date, datetime, timezone, timedelta
 from app.models.gmp_record import GMPRecord, GMPDelegation, GMPApplicationLogs, GMPFieldAuditLog
@@ -324,31 +324,75 @@ def get_field_audit_logs_by_session(
 
 # ── Decked subquery ───────────────────────────────────────────────────────────
 def _decked_subquery(db: Session):
+    """Applications that have been decked: any Decking log, EXCEPT when the
+    newest Decking log is an Undeck (the application was taken back to "not yet
+    decked" and nobody has decked it again)."""
+    latest = (
+        db.query(
+            GMPApplicationLogs.gmp_record_id.label("rid"),
+            func.max(GMPApplicationLogs.del_index).label("idx"),
+        )
+        .filter(GMPApplicationLogs.application_step == "Decking")
+        .group_by(GMPApplicationLogs.gmp_record_id)
+        .subquery()
+    )
+    undecked = (
+        db.query(GMPApplicationLogs.gmp_record_id)
+        .join(latest, and_(
+            latest.c.rid == GMPApplicationLogs.gmp_record_id,
+            latest.c.idx == GMPApplicationLogs.del_index,
+        ))
+        .filter(
+            GMPApplicationLogs.application_step == "Decking",
+            GMPApplicationLogs.action_type == "UNDECK",
+        )
+        .subquery()
+    )
     return (
         db.query(GMPApplicationLogs.gmp_record_id)
-        .filter(GMPApplicationLogs.application_step == "Decking")
+        .filter(
+            GMPApplicationLogs.application_step == "Decking",
+            GMPApplicationLogs.gmp_record_id.notin_(select(undecked.c.gmp_record_id)),
+        )
         .subquery()
+    )
+
+
+def _since_last_undeck(db: Session, query):
+    """Keep only the logs of the CURRENT deck round: the ones after the
+    application's last Undeck (all of them when it was never undecked). So a
+    re-deck replaces the Decked date and "Decked to" instead of mixing in the
+    old round. `query` must select from GMPApplicationLogs."""
+    last = (
+        db.query(
+            GMPApplicationLogs.gmp_record_id.label("u_rid"),
+            func.max(GMPApplicationLogs.del_index).label("u_idx"),
+        )
+        .filter(GMPApplicationLogs.action_type == "UNDECK")
+        .group_by(GMPApplicationLogs.gmp_record_id)
+        .subquery()
+    )
+    return query.outerjoin(last, last.c.u_rid == GMPApplicationLogs.gmp_record_id).filter(
+        or_(last.c.u_idx.is_(None), GMPApplicationLogs.del_index > last.c.u_idx)
     )
 
 
 # ── First deck ────────────────────────────────────────────────────────────────
 def _first_deck_subquery(db: Session):
     """Every Evaluator log numbered per application, oldest first. rn == 1 is
-    the first time the application was decked: who got it and when."""
-    return (
-        db.query(
-            GMPApplicationLogs.gmp_record_id.label("rid"),
-            GMPApplicationLogs.user_id.label("user_id"),
-            GMPApplicationLogs.user_name.label("user_name"),
-            GMPApplicationLogs.start_date.label("decked_at"),
-            func.row_number().over(
-                partition_by=GMPApplicationLogs.gmp_record_id,
-                order_by=(GMPApplicationLogs.del_index, GMPApplicationLogs.id),
-            ).label("rn"),
-        )
-        .filter(GMPApplicationLogs.application_step == "Evaluator")
-        .subquery()
-    )
+    the first time the application was decked: who got it and when. Only the
+    current deck round counts: after an Undeck, the next deck starts over."""
+    q = db.query(
+        GMPApplicationLogs.gmp_record_id.label("rid"),
+        GMPApplicationLogs.user_id.label("user_id"),
+        GMPApplicationLogs.user_name.label("user_name"),
+        GMPApplicationLogs.start_date.label("decked_at"),
+        func.row_number().over(
+            partition_by=GMPApplicationLogs.gmp_record_id,
+            order_by=(GMPApplicationLogs.del_index, GMPApplicationLogs.id),
+        ).label("rn"),
+    ).filter(GMPApplicationLogs.application_step == "Evaluator")
+    return _since_last_undeck(db, q).subquery()
 
 
 def _filter_decked_to(db: Session, query, user_id, date_from=None, date_to=None):
@@ -586,9 +630,11 @@ def get_gmp_records(
             )
             .filter(GMPApplicationLogs.application_step == "Decking")
             .filter(GMPApplicationLogs.accomplished_date.isnot(None))
+            .filter(or_(GMPApplicationLogs.action_type.is_(None),
+                        GMPApplicationLogs.action_type != "UNDECK"))
             .group_by(GMPApplicationLogs.gmp_record_id)
-            .subquery()
         )
+        decked_sub = _since_last_undeck(db, decked_sub).subquery()
         query = query.join(decked_sub, decked_sub.c.rid == GMPRecord.GMP_ID)
         if decked_from:
             query = query.filter(decked_sub.c.decked_at >= f"{decked_from} 00:00:00")
@@ -926,8 +972,11 @@ def get_gmp_records(
     # (lazy import: gmp_logs imports this module at load time).
     from app.crud import gmp_logs as _gmp_logs
     recommendation_by_record = _gmp_logs.get_latest_recommendations(db, record_ids)
+    # "Undeck" menu item — only rows whose open Decking task came from a re-route.
+    undeckable_ids = _gmp_logs.get_undeckable_ids(db, record_ids)
 
     for r in records:
+        r.can_undeck = r.GMP_ID in undeckable_ids
         r.all_issuances = issuances_by_dtn.get(r.GMP_DTN, [])
         r.latest_evaluator = evaluator_by_record.get(r.GMP_ID)
         _rec = recommendation_by_record.get(r.GMP_ID)

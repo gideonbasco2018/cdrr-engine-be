@@ -249,6 +249,10 @@ _NON_RECOMMENDATION_ACTIONS = {
 }
 
 
+# action_type written on the Decking log that was closed by an Undeck.
+UNDECK_ACTION = "UNDECK"
+
+
 # What the "Recommendation" column says for a task that came straight from
 # Decking: Decking has no recommendation of its own, so it is named after
 # which Decking visit it was — the first one is a "New Deck", any later one
@@ -341,6 +345,8 @@ def get_latest_recommendations(db: Session, record_ids) -> Dict[int, Dict[str, O
                 visit[l[1]] = n
         for l in reversed(logs):
             _, didx, step, _prev, act, status = l
+            if act == UNDECK_ACTION:
+                break  # taken back to "not yet decked": nothing recommended now
             if act in _NON_RECOMMENDATION_ACTIONS:
                 continue
             if act:
@@ -1161,6 +1167,121 @@ def reroute(
     _notify_gmp_assigned(db, new_log, dtn)
 
     return new_log
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Undeck
+# ─────────────────────────────────────────────────────────────────────────────
+
+class UndeckNotAllowedError(Exception):
+    """The application has no open Decking task that came from a re-route."""
+
+
+def _came_from_reroute_to_decking(logs_by_index: Dict[int, tuple], open_log: tuple) -> bool:
+    """True when this open Decking task was made by a Re-route to Decking.
+    Look at the log it came from (del_previous). A re-assignment in between is
+    only a hand-over, so walk through it to the log underneath. A reopened
+    application (its previous log is not a re-route) is NOT eligible.
+    Tuples are (del_previous, action_type, reroute_target_step)."""
+    didx = open_log[0]
+    for _ in range(10):
+        prev = logs_by_index.get(didx) if didx else None
+        if not prev:
+            return False
+        if prev[1] == "REASSIGNMENT":
+            didx = prev[0]
+            continue
+        return prev[1] == "REROUTE" and prev[2] == "Decking"
+    return False
+
+
+def get_undeckable_ids(db: Session, record_ids) -> set:
+    """Which of these applications can be undecked right now: the open Decking
+    task came from a re-route. One query for the whole page of the Queue."""
+    ids = {i for i in (record_ids or []) if i}
+    if not ids:
+        return set()
+    rows = (
+        db.query(
+            GMPApplicationLogs.gmp_record_id, GMPApplicationLogs.del_index,
+            GMPApplicationLogs.del_previous, GMPApplicationLogs.action_type,
+            GMPApplicationLogs.reroute_target_step, GMPApplicationLogs.application_step,
+            GMPApplicationLogs.application_status, GMPApplicationLogs.del_thread,
+        )
+        .filter(GMPApplicationLogs.gmp_record_id.in_(ids))
+        .all()
+    )
+    by_record: Dict[int, list] = {}
+    for r in rows:
+        by_record.setdefault(r[0], []).append(r)
+    out = set()
+    for rid, logs in by_record.items():
+        by_index = {l[1]: (l[2], l[3], l[4]) for l in logs}
+        opens = [
+            l for l in logs
+            if l[5] == "Decking" and l[6] == "IN PROGRESS" and l[7] == "Open"
+        ]
+        if not opens:
+            continue
+        newest = max(opens, key=lambda l: l[1] or 0)
+        if _came_from_reroute_to_decking(by_index, (newest[2],)):
+            out.add(rid)
+    return out
+
+
+def undeck(
+    db: Session,
+    gmp_record_id: int,
+    reason: str,
+    undecked_by_user_name: Optional[str],
+    undecked_by_user_id: Optional[int],
+) -> Optional[GMPApplicationLogs]:
+    """Take an application back to "not yet decked".
+
+    Only for an application whose open Decking task came from a re-route.
+    Closes that Decking task as COMPLETED with action_type UNDECK (its own line
+    in the Application Log: who, why, when) and clears the record's current
+    step. Nothing is deleted. When the Decker decks it again, a fresh Decking
+    task is made and the Decked date / Decked to start over from that deck.
+    Returns the closed log, or None when there is no open Decking task.
+    Raises UndeckNotAllowedError when the task did not come from a re-route."""
+    current_log = (
+        db.query(GMPApplicationLogs)
+        .filter(
+            GMPApplicationLogs.gmp_record_id == gmp_record_id,
+            GMPApplicationLogs.application_step == "Decking",
+            GMPApplicationLogs.application_status == "IN PROGRESS",
+            GMPApplicationLogs.del_thread == "Open",
+        )
+        .order_by(GMPApplicationLogs.del_index.desc())
+        .first()
+    )
+    if not current_log:
+        return None
+    if gmp_record_id not in get_undeckable_ids(db, [gmp_record_id]):
+        raise UndeckNotAllowedError(
+            "Only an application that was returned or re-routed to Decking can be undecked."
+        )
+
+    now = _now()
+    who = undecked_by_user_name or "unknown user"
+    note = f"Undecked by {who}: {reason.strip()}"
+    previous_note = (current_log.application_remarks or "").strip()
+
+    current_log.application_status   = "COMPLETED"
+    current_log.application_decision = "Undecked"
+    current_log.application_remarks  = f"{previous_note}\n{note}" if previous_note else note
+    current_log.accomplished_date    = now
+    current_log.del_last_index       = 0
+    current_log.del_thread           = "Close"
+    current_log.action_type          = UNDECK_ACTION
+
+    record = db.query(GMPRecord).filter(GMPRecord.GMP_ID == gmp_record_id).first()
+    if record:
+        record.GMP_CURRENT_STEP = None
+    db.commit()
+    db.refresh(current_log)
+    return current_log
 
 
 # ─────────────────────────────────────────────────────────────────────────────
