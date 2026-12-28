@@ -9,6 +9,24 @@ from sqlalchemy import func, desc, or_, cast, String, nullslast, exists
 from typing import Optional, List, Tuple, Dict
 from datetime import datetime, timedelta, date
 
+import re
+from io import BytesIO
+from xml.sax.saxutils import escape
+
+from reportlab.graphics.barcode import code39
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.pdfbase.pdfmetrics import stringWidth
+from reportlab.platypus import (
+    KeepInFrame,
+    PageBreak,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
+
 from app.models.main_db import MainDB
 from app.models.application_logs import ApplicationLogs
 from app.models.application_delegation import ApplicationDelegation
@@ -799,3 +817,353 @@ def get_upload_history_paginated(
     ]
 
     return data, total, total_records
+
+
+# -----------------------------
+# CPR PDF
+# -----------------------------
+CPR_INTRO = (
+    "Pursuant to the provisions of Republic Act (R.A.) No. 3720 as amended, known as "
+    "the Foods, Drugs, Devices and Cosmetics Act, and consistent with R.A. No. 6675, "
+    "known as the Generics Act of 1988, and R.A. No. 9711, otherwise known as the Food "
+    "and Drug Administration Act of 2009, the product described hereunder has been found "
+    "to conform with the requirements and standards for marketing authorization of "
+    "pharmaceutical products per existing regulations in force as of date hereof."
+)
+
+CPR_CONDITIONS = [
+    "This is subject to batch notification.",
+    "This is subject to lot release certification.",
+    "This is subject to compliance with the requirements under FDA Circular No. 2013-004 for Monitored Release (MR) drug products.",
+    "Subject to post-marketing surveillance of the marketing authorization holder’s strict compliance to the Generic Labeling Requirements following the applicable provisions of A.O No. 2016-0008 for drug products for human use and A.O. No. 105 s. 1991 for veterinary drug products.",
+    "Submit a satisfactory Bioequivalence Study Report or Biowaiver (whichever is applicable) within the validity of this CPR in accordance with FDA Circular No. 2016-019.",
+    "Dangerous Drug - To be prescribed by a PDEA S-2 licensed practitioner in a DOH (yellow) prescription form. It is a habit-forming drug.",
+    "Dangerous Drug - To be prescribed by a PDEA S-2 licensed practitioner in a personalized ordinary prescription form. It is a habit-forming drug.",
+    "Patient Information Leaflet - Appropriate information for the consumers shall be written in Filipino and/or local dialects, as appropriate.",
+    "Submit a Certificate of Good Manufacturing Practice (GMP) Compliance of Foreign Drug Manufacturer(s) within the validity of this CPR in accordance with A. O. No. 2013-0022 and FDA Circular 2014-016.",
+    "Review of the submitted Bioequivalence Study Report or Biowaiver, whichever is applicable, shall be completed by the FDA within the validity of this CPR; correspondingly, this CPR shall be revoked if product interchangeability has not been established.",
+    "Subject to satisfactory compliance to the post-approval commitments detailed in the letter accompanying this CPR.",
+]
+
+
+CPR_PARTIES = [
+    ("Manufacturer", "DB_PROD_MANU"),
+    ("Trader", "DB_PROD_TRADER"),
+    ("Repacker", "DB_PROD_REPACKER"),
+    ("Importer", "DB_PROD_IMPORTER"),
+    ("Distributor", "DB_PROD_DISTRI"),
+]
+
+
+def _cpr_key(text: str) -> str:
+    """Compare values ignoring case, spacing and punctuation"""
+    return re.sub(r"[\W_]+", "", text.casefold())
+
+
+def _cpr_party_rows(col) -> list:
+    """One block per company; roles with same name, address and country are merged"""
+    groups = {}
+    for role, prefix in CPR_PARTIES:
+        name = col(prefix)
+        if not name:
+            continue
+        address = col(f"{prefix}_ADD")
+        key = tuple(map(_cpr_key, (name, address, col(f"{prefix}_COUNTRY"))))
+        group = groups.setdefault(key, {"roles": [], "name": name, "address": address})
+        group["roles"].append(role)
+
+    rows = []
+    for group in groups.values():
+        value = f"{group['name']}\n{group['address']}"
+        rows.append(("/".join(group["roles"]), value))
+    return rows
+
+
+def _cpr_clean(value) -> str:
+    text = "" if value is None else str(value).strip()
+    # Times-Roman has no "ring above" (prints a black box), use the degree sign
+    text = text.replace("\u02da", "\u00b0")
+    return "" if text.upper() == "N/A" else text
+
+
+def _cpr_ticked(value: str) -> set:
+    """Letters typed in CPR Condition: "ek", "E, K" and "KE" all tick E and K"""
+    letters = re.sub(r"[\s,;/&.]+", "", value).upper()
+    letters = letters.removeprefix("SC")  # stored as SC + letters, e.g. SCADIK
+    # Ordinary text is not a list of letters, so it ticks nothing
+    return set(letters) if re.fullmatch(r"[A-K]*", letters) else set()
+
+
+def _cpr_date(value) -> str:
+    text = _cpr_clean(value)
+    try:
+        return date.fromisoformat(text[:10]).strftime("%d %B %Y")
+    except ValueError:
+        return text
+
+
+def _cpr_peso(value) -> str:
+    text = _cpr_clean(value)
+    try:
+        return f"Php {float(text.replace(',', '')):,.0f}"
+    except ValueError:
+        return text
+
+
+def cpr_signer(user) -> tuple:
+    """(NAME, position) of a user for the signature box"""
+    if not user:
+        return ("", "")
+    middle = _cpr_clean(getattr(user, "middle_name", None))
+    parts = [
+        _cpr_clean(user.first_name),
+        f"{middle[0]}." if middle else "",
+        _cpr_clean(user.surname),
+    ]
+    name = " ".join(filter(None, parts)) or user.username
+    return (name.upper(), _cpr_clean(getattr(user, "position", None)))
+
+
+def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
+    # Unsaved edits from the form (DB column -> value) win over the saved record
+    edits = overrides.get("fields") or {}
+
+    def col(name):
+        value = edits[name] if name in edits else getattr(record, name, None)
+        return _cpr_clean(value)
+
+    reg_no = _cpr_clean(overrides.get("reg_no")) or col("DB_REG_NO")
+    valid_until = _cpr_date(overrides.get("valid_until") or col("DB_SECPA_EXP_DATE"))
+    date_issued = _cpr_date(overrides.get("date_issued") or col("DB_SECPA_ISSUED_ON"))
+    dtn = col("DB_DTN")
+    evaluator = overrides.get("evaluator") or ("", "")
+    supervisor = overrides.get("supervisor_signer") or ("", "")
+
+    body = ParagraphStyle(
+        "body",
+        fontName="Times-Roman",
+        fontSize=10.5,
+        leading=13,
+        alignment=4,
+        firstLineIndent=40,
+    )
+    plain = ParagraphStyle("plain", parent=body, alignment=0, firstLineIndent=0)
+    bold = ParagraphStyle("bold", parent=plain, fontName="Times-Bold")
+    center = ParagraphStyle("center", parent=bold, alignment=1)
+    small = ParagraphStyle("small", parent=center, fontSize=7, leading=9)
+
+    signer = ParagraphStyle("signer", parent=small, fontName="Times-Roman", leading=8)
+
+    def signer_cell(person):
+        # Bold name with the position directly under it
+        name, position = map(escape, person)
+        return Paragraph(f"<b>{name}</b><br/>{position}", signer)
+
+    note = ParagraphStyle("note", parent=plain, alignment=4)
+
+    def p(text, style=plain):
+        return Paragraph(escape(text).replace("\n", "<br/>"), style)
+
+    flat = TableStyle(
+        [
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+        ]
+    )
+
+    def label_cell(label):
+        # Long merged labels wrap after a "/" instead of in the middle of a word
+        lines = [""]
+        for part in label.split("/"):
+            joined = f"{lines[-1]}/{part}" if lines[-1] else part
+            if lines[-1] and stringWidth(joined, bold.fontName, bold.fontSize) > 126:
+                lines[-1] += "/"
+                lines.append(part)
+            else:
+                lines[-1] = joined
+        return Paragraph("<br/>".join(map(escape, lines)), bold)
+
+    def fields(rows):
+        return Table(
+            [
+                [label_cell(label), p(":" if label else "", bold), p(value)]
+                for label, value in rows
+            ],
+            colWidths=[140, 18, 311],
+            style=flat,
+        )
+
+    first_page_body = [
+        fields(
+            [
+                ("Registration Number", reg_no),
+                ("", "\u00a0"),
+                ("Generic Name", col("DB_PROD_GEN_NAME")),
+                ("Brand Name", col("DB_PROD_BR_NAME")),
+                (
+                    "Dosage Strength & Form",
+                    f"{col('DB_PROD_DOS_STR')} {col('DB_PROD_DOS_FORM')}".strip(),
+                ),
+                ("Pharmacologic Category", col("DB_PROD_PHARMA_CAT")),
+                ("Classification", col("DB_PROD_CLASS_PRESCRIP")),
+                # Shelf Life is stored in this column (see COLUMN_MAPPING)
+                ("Approved Shelf-life", col("DB_PROD_DISTRI_SHELF_LIFE")),
+                ("Storage Condition", col("DB_STORAGE_COND")),
+                ("Packaging", col("DB_PACKAGING")),
+                ("", "\u00a0"),
+                *_cpr_party_rows(col),
+            ]
+        ),
+        Spacer(1, 16),
+        Paragraph(
+            "The marketing authorization shall be valid until "
+            f"<b><u>{escape(valid_until)}</u></b> subject to the conditions listed on the "
+            "reverse side. No change in the formulation, labelling and commercial "
+            "presentation of this product shall be made at any time during the "
+            "effectivity of this registration without prior written approval of this "
+            "Office.",
+            body,
+        ),
+        Spacer(1, 10),
+        p(
+            "This marketing authorization is subject to suspension, cancellation or recall "
+            "should any violation of R.A. No. 3720, R.A. No. 6675 and R.A. No. 9711 and/or "
+            "regulations issued thereunder involving the product be committed.",
+            body,
+        ),
+        Spacer(1, 10),
+        Paragraph(
+            "Witness My Hand and Seal of this Office, this "
+            f"<b><u>{escape(date_issued)}</u></b>.",
+            body,
+        ),
+        Spacer(1, 8),
+        p("*BY THE AUTHORITY OF THE DIRECTOR GENERAL", center),
+        Spacer(1, 24),
+        p("JESUSA JOYCE N. CIRUNAY, RPh", center),
+        p("Director IV", small),
+        p("Center for Drug Regulation and Research", small),
+        Spacer(1, 14),
+        Table(
+            [["", ""], [signer_cell(evaluator), signer_cell(supervisor)]],
+            colWidths=[105, 120],
+            rowHeights=[28, None],
+            hAlign="RIGHT",
+            style=TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 0.7, "black"),
+                    ("LINEBELOW", (0, 0), (-1, 0), 0.7, "black"),
+                    ("LINEAFTER", (0, 0), (0, -1), 0.7, "black"),
+                    ("VALIGN", (0, 1), (-1, -1), "TOP"),
+                    ("TOPPADDING", (0, 1), (-1, 1), 0),
+                ]
+            ),
+        ),
+    ]
+
+    story = [
+        # Page 1 leaves room for the title and intro
+        Spacer(1, 139),
+        # 535pt ends just above the footer; long content is scaled down to fit
+        KeepInFrame(481, 535, first_page_body, mode="shrink"),
+        PageBreak(),
+        fields([("Registration Number", reg_no)]),
+        Spacer(1, 12),
+        p("SPECIAL CONDITION:", bold),
+        Spacer(1, 8),
+        p(
+            "Provided that nothing in the registration of the product herein granted shall "
+            "be interpreted or construed as an endorsement or representation by FDA, that "
+            "Registrant has the right or privilege to the use of the name or brand so "
+            "registered; Registrant hereby agrees and affirms to indemnify and/or hold FDA "
+            "free and harmless against any and all third-party claims on infringement of "
+            "patent, trademark or intellectual property right arising from the "
+            "registration of the product.",
+            body,
+        ),
+        Spacer(1, 10),
+    ]
+
+    ticked = _cpr_ticked(col("DB_CPR_COND"))
+    for letter, text in zip("ABCDEFGHIJK", CPR_CONDITIONS):
+        box = Table(
+            [["X" if letter in ticked else "", letter]],
+            colWidths=[20, 20],
+            rowHeights=[24],
+            style=TableStyle(
+                [
+                    ("GRID", (0, 0), (-1, -1), 0.7, "black"),
+                    ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ]
+            ),
+        )
+        story += [
+            Table([[box, p(text)]], colWidths=[52, 417], style=flat),
+            Spacer(1, 6),
+        ]
+
+    # The heading only shows when at least one remarks field has content
+    remarks = [col("DB_CPR_COND_REMARKS"), col("DB_CPR_COND_ADD_REMARKS")]
+    remarks = [text for text in remarks if text]
+    if remarks:
+        story.append(p("REMARKS:", bold))
+        for text in remarks:
+            story += [Spacer(1, 8), p(text.replace("\r", ""), note)]
+
+    def first_page(canvas, doc):
+        width, height = A4
+        canvas.setFont("Helvetica-Bold", 16)
+        canvas.drawCentredString(
+            width / 2, height - 111, "CERTIFICATE OF PRODUCT REGISTRATION"
+        )
+        intro = Paragraph(CPR_INTRO, body)
+        _, intro_height = intro.wrap(doc.width, 100)
+        intro.drawOn(canvas, doc.leftMargin, height - 123 - intro_height)
+
+        canvas.setFont("Times-Bold", 7)
+        fees = filter(None, [_cpr_peso(col("DB_FEE")), _cpr_peso(col("DB_LRF"))])
+        footer = [
+            ("REG. STATUS", col("DB_APP_TYPE")),
+            ("AMOUNT", "; ".join(fees)),
+            ("OR NUMBER", col("DB_OR_NO")),
+            ("DATE", _cpr_date(col("DB_DATE_ISSUED"))),
+        ]
+        for i, (label, value) in enumerate(footer):
+            y = 79 - i * 7.5
+            canvas.drawString(77, y, label, charSpace=0.5)
+            canvas.drawString(137, y, ":")
+            canvas.drawString(148, y, value, charSpace=0.5)
+        canvas.drawString(
+            75,
+            48,
+            "*Based on FDA Order No. 2025-0026 and FDA Memorandum 2025-007",
+            charSpace=0.5,
+        )
+        canvas.drawString(77, 36, "BAR CODE", charSpace=0.5)
+        canvas.drawString(77, 29, "DOC TRACK", charSpace=0.5)
+        canvas.drawString(137, 32, ":")
+        if dtn:
+            options = dict(barHeight=17, checksum=0, quiet=0)
+            width = code39.Standard39(dtn, barWidth=1, **options).width
+            # Scale the bars so the barcode is always 160pt wide
+            code39.Standard39(dtn, barWidth=160 / width, **options).drawOn(
+                canvas, 148, 28
+            )
+            # Spread the digits under the barcode
+            gap = (142 - stringWidth(dtn, "Times-Bold", 7)) / max(len(dtn) - 1, 1)
+            canvas.drawString(148, 21, dtn, charSpace=gap)
+
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=57,
+        rightMargin=57,
+        topMargin=50,
+        bottomMargin=40,
+        title=f"CPR {dtn}",
+    )
+    doc.build(story, onFirstPage=first_page)
+    return buffer.getvalue()

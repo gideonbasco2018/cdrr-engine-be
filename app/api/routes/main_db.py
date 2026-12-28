@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_
 from typing import Optional, List
@@ -1960,6 +1961,72 @@ def get_export_columns():
     ]
     cols.append({"id": "entry_type", "label": "Entry Type", "group": "Main"})
     return {"columns": cols}
+
+
+class CprPreviewRequest(BaseModel):
+    reg_no: str = ""
+    valid_until: str = ""
+    date_issued: str = ""
+    fields: dict = {}  # unsaved edits
+    supervisor: str = ""  # username
+
+
+@router.post("/{record_id}/cpr-preview")
+def preview_cpr(
+    record_id: int,
+    data: CprPreviewRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Generate the CPR PDF preview for a record"""
+    record = crud.get_main_db_record(db, record_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Record with ID {record_id} not found",
+        )
+
+    def find_user(username):
+        return db.query(User).filter(User.username == username).first()
+
+    def log_user(*steps):
+        """User of the latest log among the given steps"""
+        log = (
+            db.query(ApplicationLogs)
+            .filter(
+                ApplicationLogs.main_db_id == record_id,
+                ApplicationLogs.application_step.in_(steps),
+            )
+            .order_by(ApplicationLogs.del_index.desc())
+            .first()
+        )
+        return (log.user or find_user(log.user_name)) if log else None
+
+    evaluator = (
+        log_user(
+            "Quality Evaluation",
+            "Compliance",
+            "PRSDD Quality Evaluation",
+            "PRSDD Compliance",
+        )
+        or current_user
+    )
+    # The one picked in the form wins, otherwise the one in the logs
+    supervisor = (
+        find_user(data.supervisor)
+        if data.supervisor
+        else log_user("Supervisor", "PRSDD Supervisor")
+    )
+
+    overrides = data.model_dump()
+    overrides["evaluator"] = crud.cpr_signer(evaluator)
+    overrides["supervisor_signer"] = crud.cpr_signer(supervisor)
+
+    return Response(
+        crud.build_cpr_pdf(record, overrides),
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="CPR.pdf"'},
+    )
 
 
 @router.get("/{record_id}", response_model=MainDBResponse)
