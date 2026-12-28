@@ -184,20 +184,42 @@ def to_text(value) -> str:
     return str(value)
 
 
-def write_audit_log(connection, drug_id, action, field, old, new, changed_by):
+AUDIT_TABLES = {
+    "manual": "fda_drug_registrations",
+    "eservices": "drug_products",
+}
+
+
+def write_audit_log(
+    connection,
+    drug_id,
+    action,
+    field,
+    old,
+    new,
+    changed_by,
+    reason=None,
+    remarks=None,
+    source_table="fda_drug_registrations",
+):
     connection.execute(
         text("""
             INSERT INTO cdrr_manual.fda_drug_audit_logs
-                (drug_id, action, field_name, old_value, new_value, changed_by, changed_at)
+                (source_table, drug_id, action, field_name, old_value, new_value,
+                 reason, remarks, changed_by, changed_at)
             VALUES
-                (:drug_id, :action, :field, :old, :new, :changed_by, NOW())
+                (:source_table, :drug_id, :action, :field, :old, :new,
+                 :reason, :remarks, :changed_by, NOW())
         """),
         {
+            "source_table": source_table,
             "drug_id": drug_id,
             "action": action,
             "field": field,
             "old": to_text(old),
             "new": to_text(new),
+            "reason": reason,
+            "remarks": remarks,
             "changed_by": changed_by,
         },
     )
@@ -213,7 +235,9 @@ def lock_drug(connection, drug_id):
     return row._mapping if row else None
 
 
-def apply_changes(connection, drug_id, current, changes, changed_by) -> int:
+def apply_changes(
+    connection, drug_id, current, changes, changed_by, reason=None, remarks=None
+) -> int:
     changed = {
         key: value
         for key, value in changes.items()
@@ -232,23 +256,32 @@ def apply_changes(connection, drug_id, current, changes, changed_by) -> int:
     )
     for key, value in changed.items():
         write_audit_log(
-            connection, drug_id, "UPDATE", key, current.get(key), value, changed_by
+            connection,
+            drug_id,
+            "UPDATE",
+            key,
+            current.get(key),
+            value,
+            changed_by,
+            reason,
+            remarks,
         )
     return len(changed)
 
 
-def get_drug_audit_logs(drug_id: int) -> List[Dict[str, Any]]:
+def get_drug_audit_logs(drug_id: int, source: str = "manual") -> List[Dict[str, Any]]:
     engine = get_fda_db_engine()
     try:
         with engine.connect() as connection:
             result = connection.execute(
                 text("""
-                    SELECT id, action, field_name, old_value, new_value, changed_by, changed_at
+                    SELECT id, source_table, action, field_name, old_value, new_value,
+                           reason, remarks, changed_by, changed_at
                     FROM cdrr_manual.fda_drug_audit_logs
-                    WHERE drug_id = :drug_id
+                    WHERE source_table = :source_table AND drug_id = :drug_id
                     ORDER BY changed_at DESC, id DESC
                 """),
-                {"drug_id": drug_id},
+                {"source_table": AUDIT_TABLES[source], "drug_id": drug_id},
             )
             logs = [dict(row._mapping) for row in result]
             for log in logs:
@@ -588,7 +621,11 @@ def update_registration_status(
 
 # ==================== UPDATE ====================
 def update_drug(
-    drug_id: int, update_data: Dict[str, Any], changed_by: str
+    drug_id: int,
+    update_data: Dict[str, Any],
+    changed_by: str,
+    reason: Optional[str] = None,
+    remarks: Optional[str] = None,
 ) -> Dict[str, Any]:
     editable = SORTABLE_COLUMNS - {"id", "uploaded_by", "date_uploaded"}
     changes = {k: v for k, v in update_data.items() if k in editable and v is not None}
@@ -602,7 +639,9 @@ def update_drug(
             if not current or current["is_canceled"] == "Y":
                 return {"success": False, "error": "Drug not found"}
 
-            apply_changes(connection, drug_id, current, changes, changed_by)
+            apply_changes(
+                connection, drug_id, current, changes, changed_by, reason, remarks
+            )
             connection.commit()
             return {"success": True, "message": "Drug updated successfully"}
     except Exception as e:
@@ -612,7 +651,9 @@ def update_drug(
 
 
 # ==================== CANCEL / RESTORE ====================
-def cancel_drug(drug_id: int, canceled_by: str) -> Dict[str, Any]:
+def cancel_drug(
+    drug_id: int, canceled_by: str, reason: str, remarks: Optional[str] = None
+) -> Dict[str, Any]:
     engine = get_fda_db_engine()
     try:
         with engine.connect() as connection:
@@ -632,7 +673,15 @@ def cancel_drug(drug_id: int, canceled_by: str) -> Dict[str, Any]:
                 {"id": drug_id, "user": canceled_by},
             )
             write_audit_log(
-                connection, drug_id, "CANCEL", "is_canceled", "N", "Y", canceled_by
+                connection,
+                drug_id,
+                "CANCEL",
+                "is_canceled",
+                "N",
+                "Y",
+                canceled_by,
+                reason=reason,
+                remarks=remarks,
             )
             connection.commit()
             return {
@@ -645,7 +694,12 @@ def cancel_drug(drug_id: int, canceled_by: str) -> Dict[str, Any]:
         engine.dispose()
 
 
-def restore_drug(drug_id: int, restored_by: str) -> Dict[str, Any]:
+def restore_drug(
+    drug_id: int,
+    restored_by: str,
+    reason: Optional[str] = None,
+    remarks: Optional[str] = None,
+) -> Dict[str, Any]:
     engine = get_fda_db_engine()
     try:
         with engine.connect() as connection:
@@ -665,7 +719,15 @@ def restore_drug(drug_id: int, restored_by: str) -> Dict[str, Any]:
                 {"id": drug_id},
             )
             write_audit_log(
-                connection, drug_id, "RESTORE", "is_canceled", "Y", "N", restored_by
+                connection,
+                drug_id,
+                "RESTORE",
+                "is_canceled",
+                "Y",
+                "N",
+                restored_by,
+                reason,
+                remarks,
             )
             connection.commit()
             return {
