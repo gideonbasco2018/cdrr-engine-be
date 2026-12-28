@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import pandas as pd
 import io
 from datetime import datetime, date
@@ -482,8 +482,10 @@ async def get_drug_by_id(drug_id: int):
 
 
 @router.get("/drugs/{drug_id}/audit-logs")
-async def get_drug_audit_logs(drug_id: int):
-    return {"status": "success", "data": crud.get_drug_audit_logs(drug_id)}
+def get_drug_audit_logs(
+    drug_id: int, source: str = Query("manual", pattern="^(manual|eservices)$")
+):
+    return {"status": "success", "data": crud.get_drug_audit_logs(drug_id, source)}
 
 
 # ==================== VERIFY REGISTRATION NUMBER ====================
@@ -569,76 +571,76 @@ async def update_registration_verification(
 
 
 # ==================== UPDATE DRUG ====================
+class ChangeReason(BaseModel):
+    reason: str = Field("", max_length=255)
+    remarks: Optional[str] = None
+
+
 @router.put("/drugs/{drug_id}")
-async def update_drug(
+def update_drug(
     drug_id: int,
     update_data: dict,
     current_user=Depends(get_current_active_user),
 ):
-    """
-    Update a drug registration
-    """
-    try:
-        result = crud.update_drug(drug_id, update_data, current_user.username)
+    reason = str(update_data.pop("reason", "") or "").strip()
+    remarks = str(update_data.pop("remarks", "") or "").strip() or None
+    if not reason or len(reason) > 255:
+        raise HTTPException(
+            status_code=400, detail="Reason is required (max 255 characters)"
+        )
 
-        if not result["success"]:
-            raise HTTPException(
-                status_code=404 if result["error"] == "Drug not found" else 400,
-                detail=result["error"],
-            )
-
-        return {"status": "success", "message": result["message"]}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to update drug: {str(e)}")
+    result = crud.update_drug(
+        drug_id, update_data, current_user.username, reason, remarks
+    )
+    if not result["success"]:
+        raise HTTPException(
+            status_code=404 if result["error"] == "Drug not found" else 400,
+            detail=result["error"],
+        )
+    return {"status": "success", "message": result["message"]}
 
 
 # ==================== CANCEL DRUG REGISTRATION ====================
 @router.put("/drugs/{drug_id}/cancel")
-async def cancel_drug(drug_id: int, current_user=Depends(get_current_active_user)):
-    """
-    Cancel a drug registration (sets is_canceled = 'Y')
-    """
-    try:
-        result = crud.cancel_drug(drug_id, current_user.username)
+def cancel_drug(
+    drug_id: int,
+    payload: ChangeReason,
+    current_user=Depends(get_current_active_user),
+):
+    reason = payload.reason.strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="Reason is required")
 
-        if not result["success"]:
-            raise HTTPException(
-                status_code=404 if result["error"] == "Drug not found" else 400,
-                detail=result["error"],
-            )
-
-        return {"status": "success", "message": result["message"]}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to cancel drug: {str(e)}")
+    result = crud.cancel_drug(
+        drug_id, current_user.username, reason, (payload.remarks or "").strip() or None
+    )
+    if not result["success"]:
+        raise HTTPException(
+            status_code=404 if result["error"] == "Drug not found" else 400,
+            detail=result["error"],
+        )
+    return {"status": "success", "message": result["message"]}
 
 
 # ==================== RESTORE CANCELED DRUG ====================
 @router.put("/drugs/{drug_id}/restore")
-async def restore_drug(drug_id: int, current_user=Depends(get_current_active_user)):
-    """
-    Restore a canceled drug registration (sets is_canceled = 'N')
-    """
-    try:
-        result = crud.restore_drug(drug_id, current_user.username)
-
-        if not result["success"]:
-            raise HTTPException(
-                status_code=404 if result["error"] == "Drug not found" else 400,
-                detail=result["error"],
-            )
-
-        return {"status": "success", "message": result["message"]}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to restore drug: {str(e)}")
+def restore_drug(
+    drug_id: int,
+    payload: ChangeReason,
+    current_user=Depends(get_current_active_user),
+):
+    result = crud.restore_drug(
+        drug_id,
+        current_user.username,
+        payload.reason.strip() or None,
+        (payload.remarks or "").strip() or None,
+    )
+    if not result["success"]:
+        raise HTTPException(
+            status_code=404 if result["error"] == "Drug not found" else 400,
+            detail=result["error"],
+        )
+    return {"status": "success", "message": result["message"]}
 
 
 class BulkFromDTNsRequest(BaseModel):

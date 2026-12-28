@@ -57,3 +57,4 @@ rarfile
 weasyprint
 jinja2
 
+reportlab
