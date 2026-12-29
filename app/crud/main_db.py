@@ -879,6 +879,25 @@ def _cpr_party_rows(col) -> list:
     return rows
 
 
+# CLIDP = Certificate of Listing of Identical Drug Product (wording from its template)
+CLIDP_CONDITIONS = list(CPR_CONDITIONS)
+CLIDP_CONDITIONS[2] = (
+    "This is subject to compliance with the requirements under FDA Circular No. 2013-004 for drug products under Monitored Release (MR) registration."
+)
+CLIDP_CONDITIONS[5] = (
+    "Dangerous Drug - To be prescribed by PDEA S-2 licensed practitioner in a DOH (yellow) prescription form. It is a habit-forming drug."
+)
+CLIDP_CONDITIONS[6] = (
+    "Dangerous Drug - To be prescribed by PDEA S-2 licensed practitioner in a personalized ordinary prescription. It is a habit-forming drug."
+)
+CLIDP_CONDITIONS[7] = (
+    "Patient Information Leaflet - Appropriate information for the consumers shall be written in Filipino and/or local dialect(s), as appropriate."
+)
+CLIDP_CONDITIONS[8] = (
+    "Submit a Certificate of Good Manufacturing Practice (GMP) Compliance of Foreign Drug Manufacturer(s) within the validity of this CPR in accordance with A. O. 2013-0022 and FDA Circular 2014-016."
+)
+
+
 def _cpr_clean(value) -> str:
     text = "" if value is None else str(value).strip()
     # Times-Roman has no "ring above" (prints a black box), use the degree sign
@@ -910,6 +929,13 @@ def _cpr_peso(value) -> str:
         return text
 
 
+def _is_clidp(reg_no: str) -> bool:
+    """DRP-1234 is the mother CPR; DRP-1234-01, -02... are CLIDP"""
+    return bool(
+        re.fullmatch(r"[A-Z]+-[A-Z]*\d+-\d{1,3}", reg_no.replace(" ", "").upper())
+    )
+
+
 def cpr_signer(user) -> tuple:
     """(NAME, position) of a user for the signature box"""
     if not user:
@@ -933,6 +959,8 @@ def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
         return _cpr_clean(value)
 
     reg_no = _cpr_clean(overrides.get("reg_no")) or col("DB_REG_NO")
+    is_clidp = _is_clidp(reg_no)
+    certificate = "Certificate of Listing" if is_clidp else "marketing authorization"
     valid_until = _cpr_date(overrides.get("valid_until") or col("DB_SECPA_EXP_DATE"))
     date_issued = _cpr_date(overrides.get("date_issued") or col("DB_SECPA_ISSUED_ON"))
     dtn = col("DB_DTN")
@@ -1017,17 +1045,32 @@ def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
         ),
         Spacer(1, 16),
         Paragraph(
-            "The marketing authorization shall be valid until "
-            f"<b><u>{escape(valid_until)}</u></b> subject to the conditions listed on the "
-            "reverse side. No change in the formulation, labelling and commercial "
-            "presentation of this product shall be made at any time during the "
-            "effectivity of this registration without prior written approval of this "
-            "Office.",
+            (
+                (
+                    "The Certificate of Listing issued to the above Distributor shall be "
+                    f"valid until <b><u>{escape(valid_until)}</u></b>, which covers the "
+                    "unexpired term of the Principal CPR, subject to the conditions listed "
+                    "on the reverse side. No change in the ownership, registrant’s "
+                    "address/location, manufacturer, excipients, formulation, dosage form, "
+                    "strength, therapeutic indication, manufacturing process, labelling and "
+                    "commercial presentation, and packaging of the Principal product covered "
+                    "by the Principal CPR without prior approval of this Office."
+                )
+                if is_clidp
+                else (
+                    "The marketing authorization shall be valid until "
+                    f"<b><u>{escape(valid_until)}</u></b> subject to the conditions listed on "
+                    "the reverse side. No change in the formulation, labelling and commercial "
+                    "presentation of this product shall be made at any time during the "
+                    "effectivity of this registration without prior written approval of this "
+                    "Office."
+                )
+            ),
             body,
         ),
         Spacer(1, 10),
         p(
-            "This marketing authorization is subject to suspension, cancellation or recall "
+            f"This {certificate} is subject to suspension, cancellation or recall "
             "should any violation of R.A. No. 3720, R.A. No. 6675 and R.A. No. 9711 and/or "
             "regulations issued thereunder involving the product be committed.",
             body,
@@ -1062,6 +1105,10 @@ def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
         ),
     ]
 
+    # The copy without signatories drops the box (the last item on page 1)
+    if not overrides.get("signatories", True):
+        first_page_body.pop()
+
     story = [
         # Page 1 leaves room for the title and intro
         Spacer(1, 139),
@@ -1086,7 +1133,9 @@ def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
     ]
 
     ticked = _cpr_ticked(col("DB_CPR_COND"))
-    for letter, text in zip("ABCDEFGHIJK", CPR_CONDITIONS):
+    for letter, text in zip(
+        "ABCDEFGHIJK", CLIDP_CONDITIONS if is_clidp else CPR_CONDITIONS
+    ):
         box = Table(
             [["X" if letter in ticked else "", letter]],
             colWidths=[20, 20],
@@ -1114,10 +1163,11 @@ def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
 
     def first_page(canvas, doc):
         width, height = A4
-        canvas.setFont("Helvetica-Bold", 16)
-        canvas.drawCentredString(
-            width / 2, height - 111, "CERTIFICATE OF PRODUCT REGISTRATION"
-        )
+        title = "CERTIFICATE OF PRODUCT REGISTRATION"
+        if is_clidp:
+            title = "CERTIFICATE OF LISTING OF IDENTICAL DRUG PRODUCT"
+        canvas.setFont("Helvetica-Bold", 15 if is_clidp else 16)
+        canvas.drawCentredString(width / 2, height - 111, title)
         intro = Paragraph(CPR_INTRO, body)
         _, intro_height = intro.wrap(doc.width, 100)
         intro.drawOn(canvas, doc.leftMargin, height - 123 - intro_height)
@@ -1130,8 +1180,11 @@ def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
             ("OR NUMBER", col("DB_OR_NO")),
             ("DATE", _cpr_date(col("DB_DATE_ISSUED"))),
         ]
+        if is_clidp:
+            footer.insert(1, ("OTHER DTN", col("DB_OLD_RSN")))
         for i, (label, value) in enumerate(footer):
-            y = 79 - i * 7.5
+            # Rows are bottom-aligned, so the extra CLIDP row grows upward
+            y = 56.5 + (len(footer) - 1 - i) * 7.5
             canvas.drawString(77, y, label, charSpace=0.5)
             canvas.drawString(137, y, ":")
             canvas.drawString(148, y, value, charSpace=0.5)
@@ -1163,7 +1216,7 @@ def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
         rightMargin=57,
         topMargin=50,
         bottomMargin=40,
-        title=f"CPR {dtn}",
+        title=f"{'CLIDP' if is_clidp else 'CPR'} {dtn}",
     )
     doc.build(story, onFirstPage=first_page)
     return buffer.getvalue()

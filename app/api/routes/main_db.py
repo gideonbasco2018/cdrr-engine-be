@@ -1969,6 +1969,7 @@ class CprPreviewRequest(BaseModel):
     date_issued: str = ""
     fields: dict = {}  # unsaved edits
     supervisor: str = ""  # username
+    signatories: bool = True  # False = no signature box
 
 
 @router.post("/{record_id}/cpr-preview")
