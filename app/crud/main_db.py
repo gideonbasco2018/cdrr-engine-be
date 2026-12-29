@@ -868,13 +868,22 @@ def _cpr_party_rows(col) -> list:
         if not name:
             continue
         address = col(f"{prefix}_ADD")
-        key = tuple(map(_cpr_key, (name, address, col(f"{prefix}_COUNTRY"))))
-        group = groups.setdefault(key, {"roles": [], "name": name, "address": address})
+        country = col(f"{prefix}_COUNTRY")
+        key = tuple(map(_cpr_key, (name, address, country)))
+        group = groups.setdefault(
+            key,
+            {"roles": [], "name": name, "address": address, "country": country},
+        )
         group["roles"].append(role)
 
     rows = []
     for group in groups.values():
-        value = f"{group['name']}\n{group['address']}"
+        address = group["address"]
+        country = group["country"]
+        # Append the country to the address unless it is already written there
+        if country and _cpr_key(country) not in _cpr_key(address):
+            address = f"{address}, {country}" if address else country
+        value = f"{group['name']}\n{address}"
         rows.append(("/".join(group["roles"]), value))
     return rows
 
@@ -979,6 +988,14 @@ def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
     bold = ParagraphStyle("bold", parent=plain, fontName="Times-Bold")
     center = ParagraphStyle("center", parent=bold, alignment=1)
     small = ParagraphStyle("small", parent=center, fontSize=7, leading=9)
+    # Director's title lines: regular weight, same size on both lines
+    title_line = ParagraphStyle(
+        "title_line",
+        parent=center,
+        fontName="Times-Roman",
+        fontSize=9,
+        leading=11,
+    )
 
     signer = ParagraphStyle("signer", parent=small, fontName="Times-Roman", leading=8)
 
@@ -1085,8 +1102,8 @@ def build_cpr_pdf(record: MainDB, overrides: Dict) -> bytes:
         p("*BY THE AUTHORITY OF THE DIRECTOR GENERAL", center),
         Spacer(1, 24),
         p("JESUSA JOYCE N. CIRUNAY, RPh", center),
-        p("Director IV", small),
-        p("Center for Drug Regulation and Research", small),
+        p("Director IV", title_line),
+        p("Center for Drug Regulation and Research", title_line),
         Spacer(1, 14),
         Table(
             [["", ""], [signer_cell(evaluator), signer_cell(supervisor)]],
